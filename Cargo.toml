@@ -10,7 +10,6 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-badger = { path = "crates/badger" }
 badger-fixtures = { path = "crates/badger-fixtures" }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }

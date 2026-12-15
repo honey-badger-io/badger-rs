@@ -9,7 +9,7 @@ Port of [dgraph-io/badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.
 | Topic | Decision |
 |---|---|
 | Purpose | Learning port: correctness and understanding come first, performance tuning later |
-| Scope | The current feature set, in full |
+| Scope | The library's current feature set, in full; the `badger` command-line tool is not ported |
 | On-disk format | **Byte-compatible with Go Badger v4.9.6**: SST, vlog, `.mem` WAL, MANIFEST, KEYREGISTRY, DISCARD |
 | Concurrency | `std::thread` + `crossbeam-channel`, no async runtime |
 | API style | Closure-based, mirroring Go: `db.update(\|txn\| ...)`, `item.value(\|v\| ...)` |
@@ -44,7 +44,6 @@ Port of [dgraph-io/badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.
 | mmap / `x/sys` | `memmap2`, `rustix`/`libc`, `fs4` (dir locking) |
 | protobuf / flatbuffers | `prost` + `prost-build`, `flatbuffers` (from `fb/flatbuffer.fbs`) |
 | OpenTelemetry | `metrics` crate behind a `metrics` feature |
-| cobra | `clap` |
 | testify | built-in tests, `proptest`, `tempfile` |
 
 ## Workspace layout
@@ -69,7 +68,6 @@ badger-rust/
         oracle.rs, txn.rs, iterator.rs
         batch.rs, merge.rs, stream.rs, stream_writer.rs, backup.rs, publisher.rs
         options.rs, error.rs, db.rs, lib.rs
-    badger-cli/              # info, backup, restore, flatten, bank, benchmarks
     badger-fixtures/         # test support: loads compat/fixtures, writes JSON Go can verify
   compat/
     go-fixtures/             # small Go program (go.mod pins badger v4.9.6)
@@ -407,7 +405,7 @@ Deviations and findings:
   Go, `meta` carries the user meta, deletes arrive with empty values, and
   an empty prefix also matches the `!badger!txn` markers.
 - Master key rotation is a library function, `rotate_master_key(dir, old,
-  new)` (Go has it only in the `rotate` command; the CLI comes in Phase 8).
+  new)` (Go has it only in the `rotate` command).
   It takes the directory lock, so it fails on an open DB (Go does not
   check). Data keys rotate by age as in Go (Phase 3).
 
@@ -417,8 +415,7 @@ Deviations and findings:
 - Backup/load (`backup.go`), Subscribe (`publisher.go`), encryption key rotation.
 - **Done when:** the corresponding Go tests are ported and pass; Go-produced backups load in Rust and the reverse.
 
-### Phase 8: CLI and hardening
-- `badger-cli`: `info`, `backup`, `restore`, `flatten`, `stream`, `bank` (consistency test), `benchmark read/write`.
+### Phase 8: hardening
 - Metrics behind a feature flag.
 - `cargo-fuzz` on the decoders (block, index, vlog header, manifest).
 - Criterion benchmarks compared with Go for interest; a profiling pass if time allows.
