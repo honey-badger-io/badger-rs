@@ -417,9 +417,16 @@ Deviations and findings:
 
 ### Phase 8: hardening
 - `bank` consistency test (Go's `badger/cmd/bank.go`), as a library test.
+- `cargo-fuzz` on the decoders (block, index, vlog header, manifest): corrupt input must
+  give an error, never a panic or a huge allocation. Seed the corpora from the Go fixtures.
+- A small `proptest` model test (set/delete/get/iterate/reopen against a `BTreeMap`), next to
+  `tests/workload.rs`, mainly for shrinking failures to a minimal sequence.
+- `vlog_percentile`: return `InvalidOptions` when it is set. Today it is accepted but ignored;
+  the dynamic value threshold stays unported.
 - Metrics behind a feature flag.
-- `cargo-fuzz` on the decoders (block, index, vlog header, manifest).
 - Criterion benchmarks compared with Go for interest; a profiling pass if time allows.
+- **Done when:** the `bank` test passes with compaction and GC active, every fuzz target runs
+  for an hour without a crash, and the benchmarks run for both Rust and Go.
 
 ## Testing strategy
 
