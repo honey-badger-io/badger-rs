@@ -16,7 +16,7 @@
 //!   application chooses the logger and level.
 //! - `namespace_offset` is an `Option` instead of `-1` meaning "none".
 //! - Validation (`checkAndSetOptions` in Go's `db.go`) comes with `DB::open`.
-//! - `FromSuperFlag` (string-based options for CLIs) is not ported yet.
+//! - `FromSuperFlag` (string-based options for CLIs) is not ported.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

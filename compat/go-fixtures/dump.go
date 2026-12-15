@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -77,6 +78,12 @@ func dumpDB(dir string, o DBOptions, readOnly bool) (maxVersion uint64, entries 
 	opts, err := badgerOptions(dir, o)
 	if err != nil {
 		return 0, nil, err
+	}
+	if readOnly {
+		// Once the newest data key is older than the rotation period (10 days by
+		// default), Badger creates a new one even in read-only mode, and fails to
+		// save it. Only do this for existing DBs: a new one would never get a key.
+		opts = opts.WithEncryptionKeyRotationDuration(math.MaxInt64)
 	}
 	db, err := badger.Open(opts.WithReadOnly(readOnly))
 	if err != nil {

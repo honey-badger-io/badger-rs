@@ -56,13 +56,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "badger-cli"
-version = "0.1.0"
-dependencies = [
- "badger",
-]
-
-[[package]]
 name = "badger-fixtures"
 version = "0.1.0"
 dependencies = [
