@@ -416,6 +416,7 @@ Deviations and findings:
 - **Done when:** the corresponding Go tests are ported and pass; Go-produced backups load in Rust and the reverse.
 
 ### Phase 8: hardening
+- `bank` consistency test (Go's `badger/cmd/bank.go`), as a library test.
 - Metrics behind a feature flag.
 - `cargo-fuzz` on the decoders (block, index, vlog header, manifest).
 - Criterion benchmarks compared with Go for interest; a profiling pass if time allows.
