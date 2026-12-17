@@ -197,7 +197,9 @@ impl TableBuilder {
         cur.data
             .extend_from_slice(&(checksum.len() as u32).to_be_bytes());
 
-        self.uncompressed_size += cur.data.len() as u32;
+        // Only informative: wraps for over 4 GiB of very compressible data, as
+        // in Go.
+        self.uncompressed_size = self.uncompressed_size.wrapping_add(cur.data.len() as u32);
         // Index entry estimate: the base key rounded up to 4 bytes, plus 40
         // bytes of flatbuffer overhead, offset and length.
         self.len_offsets += (cur.base_key.len().div_ceil(4) * 4) as u32 + 40;

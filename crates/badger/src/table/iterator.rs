@@ -114,6 +114,9 @@ impl TableIterator {
     /// Moves to the last entry with key <= `key`.
     pub(crate) fn seek_for_prev(&mut self, key: &[u8]) {
         self.seek_forward(key);
+        if matches!(self.err, Some(IterError::Err(_))) {
+            return; // moving on would hide it
+        }
         if self.bi.key != key {
             self.prev();
         }

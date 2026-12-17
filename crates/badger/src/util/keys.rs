@@ -56,6 +56,13 @@ pub fn compare_keys(a: &[u8], b: &[u8]) -> Ordering {
     ak.cmp(bk).then_with(|| at.cmp(bt))
 }
 
+/// Whether the user key of the internal key `key` starts with `prefix`.
+/// Testing the internal key itself is wrong: its version starts with 0xff
+/// bytes, so `a` would match the prefix `a\xff` (Go has that bug).
+pub fn has_prefix(key: &[u8], prefix: &[u8]) -> bool {
+    parse_key(key).starts_with(prefix)
+}
+
 /// Whether two internal keys have the same user key, ignoring versions.
 pub fn same_key(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && parse_key(a) == parse_key(b)

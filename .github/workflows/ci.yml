@@ -21,7 +21,9 @@ jobs:
       # rustup picks up rust-toolchain.toml automatically.
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --features badger/metrics -- -D warnings
       - run: cargo test --workspace
+      - run: cargo test -p badger --features metrics --test metrics
 
   fixtures:
     name: Go fixture generator
@@ -75,6 +77,22 @@ jobs:
             case "$name" in crash-wal*) continue ;; esac  # cannot be opened read-only
             ./go-fixtures verify "../fixtures/db/$name" "$json"
           done
+
+  fuzz:
+    name: Fuzz the decoders (1 minute)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install cargo-fuzz --locked
+      - run: make fuzz FUZZ_SECS=60
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-failures
+          path: |
+            fuzz/artifacts
+            fuzz/target/*.log
 
   loom:
     name: Loom (skiplist)

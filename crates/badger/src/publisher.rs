@@ -92,7 +92,7 @@ impl Publisher {
             }
             let mut batched: HashMap<u64, pb::KvList> = HashMap::new();
             for e in entries {
-                let ids = state.indexer.get(&e.key);
+                let ids = state.indexer.get(parse_key(&e.key));
                 if ids.is_empty() {
                     continue;
                 }

@@ -48,16 +48,17 @@ use prost::Message;
 
 use crate::error::{Error, Result, ResultExt};
 use crate::fb;
+use crate::metrics;
 use crate::options::{ChecksumVerificationMode, CompressionType};
 use crate::pb;
 use crate::util::bloom;
 use crate::util::checksum::verify_checksum;
 use crate::util::compression::decompress;
 use crate::util::encrypt::{BLOCK_SIZE as IV_SIZE, xor_block_alloc};
-use crate::util::keys::compare_keys;
+use crate::util::keys::{TS_SIZE, compare_keys, has_prefix};
 
 pub use block::Block;
-use block::BlockIterator;
+pub(crate) use block::{BlockIterator, IterError};
 pub use builder::{BuildData, TableBuilder};
 pub use cache::{BlockCache, IndexCache, new_block_cache, new_index_cache};
 pub use iterator::{ConcatIterator, TableIterator};
@@ -84,6 +85,8 @@ pub struct TableOptions {
     pub block_cache: Option<BlockCache>,
     /// Cache of decrypted indexes of encrypted tables.
     pub index_cache: Option<IndexCache>,
+    /// Count bloom filter checks (see [`crate::metrics`]).
+    pub metrics_enabled: bool,
 }
 
 impl fmt::Debug for TableOptions {
@@ -98,6 +101,7 @@ impl fmt::Debug for TableOptions {
             .field("zstd_compression_level", &self.zstd_compression_level)
             .field("block_cache", &self.block_cache.is_some())
             .field("index_cache", &self.index_cache.is_some())
+            .field("metrics_enabled", &self.metrics_enabled)
             .finish()
     }
 }
@@ -243,9 +247,14 @@ impl Table {
             let mut bi = BlockIterator::default();
             bi.set_block(t.block(t.cheap.offsets_len - 1, false)?);
             bi.seek_to_last();
-            if let Some(block::IterError::Err(e)) = &bi.err {
+            let problem = match &bi.err {
+                None => None,
+                Some(IterError::Eof) => Some("the last block is empty".to_string()),
+                Some(IterError::Err(e)) => Some(e.to_string()),
+            };
+            if let Some(problem) = problem {
                 return Err(Error::corruption(format!(
-                    "failed to initialize biggest for table {}: {e}",
+                    "failed to initialize biggest for table {}: {problem}",
                     t.filename()
                 )));
             }
@@ -327,7 +336,12 @@ impl Table {
         } else {
             stored
         };
-        fb::root_as_table_index(&index)?;
+        let ti = fb::root_as_table_index(&index)?;
+        // Searching the blocks compares their first keys, versions included.
+        let valid_key = |bo: fb::BlockOffset<'_>| bo.key().is_some_and(|k| k.len() >= TS_SIZE);
+        if !ti.offsets().is_none_or(|o| o.iter().all(valid_key)) {
+            return Err(Error::corruption("index has a block key without a version"));
+        }
         Ok(index)
     }
 
@@ -481,11 +495,18 @@ impl Table {
         if self.cheap.bloom_filter_len == 0 {
             return false;
         }
-        self.with_index(|ti| {
-            let filter = ti.bloom_filter().map(|b| b.bytes()).unwrap_or_default();
-            !bloom::may_contain(filter, hash)
-        })
-        .unwrap_or(false)
+        let count = |key| metrics::add_key(self.opts.metrics_enabled, metrics::BLOOM_HITS, key, 1);
+        count("DoesNotHave_ALL");
+        let absent = self
+            .with_index(|ti| {
+                let filter = ti.bloom_filter().map(|b| b.bytes()).unwrap_or_default();
+                !bloom::may_contain(filter, hash)
+            })
+            .unwrap_or(false);
+        if absent {
+            count("DoesNotHave_HIT");
+        }
+        absent
     }
 
     /// Splits the table into about `n` ranges, returning the first key of
@@ -498,7 +519,7 @@ impl Table {
         let mut out = Vec::new();
         for i in (0..self.cheap.offsets_len).step_by(jump) {
             let key = self.block_key(i)?;
-            if key.starts_with(prefix) {
+            if has_prefix(&key, prefix) {
                 out.push(key);
             }
         }

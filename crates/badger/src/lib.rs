@@ -29,6 +29,7 @@
 //! | `db.go`, `managed_db.go` | [`db`], `write` (internal: writer and flush threads) |
 //! | `txn.go` | [`txn`], `oracle` (internal) |
 //! | `iterator.go` | [`iterator`] |
+//! | `y/metrics.go` | [`metrics`] |
 //! | `dir_unix.go` | [`dir_lock`] |
 
 pub mod backup;
@@ -39,6 +40,9 @@ pub mod dir_lock;
 mod discard;
 pub mod error;
 pub mod fb;
+#[cfg(any(all(test, not(miri)), fuzzing))]
+#[doc(hidden)]
+pub mod fuzz;
 pub mod iterator;
 pub mod key_registry;
 mod levels;
@@ -46,6 +50,7 @@ pub mod log_file;
 pub mod manifest;
 pub mod memtable;
 pub mod merge;
+pub mod metrics;
 pub mod options;
 mod oracle;
 pub mod pb;

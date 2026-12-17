@@ -19,6 +19,9 @@ The Rust side reads them through the `badger-fixtures` crate
 (`crates/badger-fixtures`). Set `BADGER_FIXTURES=<dir>` to point the tests at
 another fixtures directory.
 
+`go-fixtures/bench_test.go` (`make bench-go`) is the Go side of the benchmarks in
+`crates/badger/benches`.
+
 ## Golden values
 
 `golden/phase1.json` (written by `go-fixtures golden`) records exact outputs of

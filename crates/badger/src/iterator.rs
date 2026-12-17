@@ -14,6 +14,9 @@
 //!   log values are copied, on scoped threads for bigger batches (Go starts
 //!   a goroutine per item). A failed prefetch is not reported; the value is
 //!   read again (and the error returned) by [`Item::value`].
+//! - If value log GC moved an item's value and deleted the file before the
+//!   value is read, [`Item::value`] looks up where it went (Go logs an error
+//!   and returns an empty value).
 //! - `Close` is `Drop`, and the borrow checker replaces Go's "unclosed
 //!   iterator" panic in `Txn.Discard`.
 
@@ -23,6 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::db::DbInner;
 use crate::error::Result;
 use crate::levels::BoxedIter;
+use crate::metrics;
 use crate::structs::{BIT_DELETE, BIT_DISCARD_EARLIER_VERSIONS, BIT_VALUE_POINTER, ValuePointer};
 use crate::table::{MergeIterator, Table};
 use crate::txn::Txn;
@@ -111,16 +115,42 @@ impl<'a> Item<'a> {
         if self.meta & BIT_VALUE_POINTER == 0 {
             return Ok(f(&self.vptr));
         }
-        let vp = ValuePointer::decode(&self.vptr)?;
-        self.db.vlog.read(vp, f).inspect_err(|e| {
-            log::error!(
-                "Unable to read: Key: {:?}, Version : {}, meta: {}, userMeta: {} Error: {e}",
-                self.key,
-                self.version,
-                self.meta,
-                self.user_meta
-            )
-        })
+        let mut vp = ValuePointer::decode(&self.vptr)?;
+        let mut f = Some(f);
+        loop {
+            let res = self.db.vlog.read(vp, |v| (f.take().expect("read once"))(v));
+            let Err(e) = res else { return res };
+            // Value log GC may have moved the value and deleted the file
+            // since the lookup.
+            match self.moved_to() {
+                Some(new) if new != vp => vp = new,
+                _ => {
+                    log::error!(
+                        "Unable to read: Key: {:?}, Version : {}, meta: {}, userMeta: {} \
+                         Error: {e}",
+                        self.key,
+                        self.version,
+                        self.meta,
+                        self.user_meta
+                    );
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Where the LSM tree now says this version's value is. GC writes a
+    /// moved value's new pointer before it deletes the old file.
+    fn moved_to(&self) -> Option<ValuePointer> {
+        let vs = self
+            .db
+            .get(&key_with_ts(&self.key, self.version))
+            .ok()
+            .flatten()?;
+        if vs.version != self.version || vs.meta & BIT_VALUE_POINTER == 0 {
+            return None;
+        }
+        ValuePointer::decode(&vs.value).ok()
     }
 
     /// A copy of the value.
@@ -328,6 +358,11 @@ impl Drop for Iterator<'_> {
 impl<'t> Iterator<'t> {
     pub(crate) fn new(txn: &'t Txn<'t>, opt: IteratorOptions, prefix_is_key: bool) -> Self {
         let db = txn.db();
+        metrics::add(db.opt.metrics_enabled, metrics::ITERATORS, 1);
+        // Value log GC keeps the files this iterator may read until it ends.
+        // Counted before looking at any table: a file GC deletes earlier than
+        // this has its values' new pointers in the tables collected below.
+        db.vlog.incr_iterator_count();
         let mut iters: Vec<BoxedIter> = Vec::new();
         // An update transaction's own writes come first, so they win.
         if let Some(pw) = txn.pending_writes_iter(opt.reverse) {
@@ -337,8 +372,6 @@ impl<'t> Iterator<'t> {
             iters.push(Box::new(mt.skiplist().uni_iter(opt.reverse)));
         }
         db.lc.append_iterators(&mut iters, &opt, prefix_is_key);
-        // Value log GC keeps the files this iterator may read until it ends.
-        db.vlog.incr_iterator_count();
         let lookahead = if opt.prefetch_values {
             opt.prefetch_size.max(1)
         } else {
@@ -439,7 +472,7 @@ impl<'t> Iterator<'t> {
             mi.next();
             return false;
         }
-        if !is_internal && db.is_banned(key).is_err() {
+        if !is_internal && db.is_banned(parse_key(key)).is_err() {
             mi.next();
             return false;
         }

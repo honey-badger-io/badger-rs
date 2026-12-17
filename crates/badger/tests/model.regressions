@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bc8cbebfd25435a1f6ba5c64e3304e91c1b370f98f30cb62ee1755a57a009282 # shrinks to ops = [Txn([Set(6, 0)], true), Txn([Set(0, 0)], true), DropPrefix(5)], compression = None

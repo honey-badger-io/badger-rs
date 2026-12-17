@@ -644,3 +644,123 @@ fn gc_write_back_does_not_resurrect_deleted_key() {
     assert!(matches!(got, Err(Error::KeyNotFound)), "{got:?}");
     db.close().unwrap();
 }
+
+/// GC moves a value and deletes its file while a transaction holds an item
+/// that points into it (no iterator is open to defer the delete). In Go the
+/// item then silently reads as empty. Found by the bank test.
+#[test]
+fn item_read_after_gc_moved_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    write_100(&db);
+    let first = db.inner.vlog.sorted_fids()[0];
+    let txn = db.new_transaction(false);
+    let item = txn.get(&key(0)).unwrap();
+    assert_eq!(ValuePointer::decode(&item.vptr).unwrap().fid, first);
+    // An item from an iterator that is closed before the value is read.
+    let from_iter = {
+        let mut it = txn.iter(IteratorOptions {
+            prefetch_values: false,
+            ..Default::default()
+        });
+        it.seek(&key(1));
+        it.item().clone()
+    };
+    // The snapshot's version is moved, though a newer one exists.
+    db.update(|txn| txn.set(key(0), "new")).unwrap();
+
+    rewrite_first_file(&db);
+    assert!(!db.inner.vlog.sorted_fids().contains(&first));
+    assert_eq!(item.value_copy().unwrap(), big_value(0));
+    assert_eq!(from_iter.value_copy().unwrap(), big_value(1));
+    // And again, after the copy moved too.
+    while db.inner.vlog.sorted_fids().len() > 1 && db.inner.vlog.sorted_fids()[0] < 8 {
+        rewrite_first_file(&db);
+    }
+    assert_eq!(item.value_copy().unwrap(), big_value(0));
+    drop(from_iter);
+    drop(item);
+    drop(txn);
+    assert_eq!(get(&db, &key(0)).unwrap(), b"new");
+    db.close().unwrap();
+}
+
+/// An internal key ends in its inverted version, which starts with 0xff
+/// bytes: `a` must not be taken for a key with the prefix `a\xff` (as in
+/// Go). Found by `tests/model.rs`.
+#[test]
+fn version_bytes_are_not_part_of_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = drop_options(dir.path()).with_namespace_offset(Some(0));
+    let db = DB::open(opt).unwrap();
+    let sub = db
+        .subscribe(&[crate::pb::Match {
+            prefix: b"a\xff".to_vec(),
+            ignore_bytes: String::new(),
+        }])
+        .unwrap();
+    let set = |k: &[u8]| db.update(|txn| txn.set(k, k)).unwrap();
+
+    // From the memtable, from L0 and from a lower level.
+    for flattened in [false, true] {
+        set(b"a");
+        set(b"a\xff\xff");
+        if flattened {
+            db.drop_prefix(&[b"a\xff\xff"]).unwrap(); // flushes
+            set(b"a\xff\xff");
+            db.flatten(1).unwrap();
+        }
+        db.drop_prefix(&[b"a\xff"]).unwrap();
+        assert_eq!(get(&db, b"a").unwrap(), b"a");
+        assert_eq!(num_keys(&db), 1);
+    }
+
+    // Too short to have a namespace, so none can be banned.
+    db.ban_namespace(u64::from_be_bytes(*b"a\xff\xff\xff\xff\xff\xff\xff"))
+        .unwrap();
+    assert_eq!(num_keys(&db), 1, "the iterator hid a key get finds");
+
+    db.close().unwrap();
+    while let Some(list) = sub.recv() {
+        for kv in list.kv {
+            assert_eq!(kv.key, b"a\xff\xff", "published to the wrong prefix");
+        }
+    }
+}
+
+/// One flipped bit in a value log file costs one value, not (as in Go) every
+/// value after it once GC deletes the file.
+#[test]
+fn gc_keeps_a_file_with_a_corrupt_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    write_100(&db);
+    let first = db.inner.vlog.sorted_fids()[0];
+    db.close().unwrap();
+    let path = crate::vlog::vlog_file_path(dir.path(), first);
+    let good = fs::read(&path).unwrap();
+    let mut bytes = good.clone();
+    bytes[5 * (32 << 10)] ^= 1;
+    fs::write(&path, bytes).unwrap();
+
+    let readable = |db: &DB| {
+        (0..100)
+            .filter(|&i| get(db, &key(i)).is_ok_and(|v| v == big_value(i)))
+            .count()
+    };
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    let err = crate::vlog::rewrite_for_test(&db.inner, first).unwrap_err();
+    assert!(err.to_string().contains("corrupt entry"), "{err}");
+    assert_eq!(readable(&db), 99);
+    db.close().unwrap();
+
+    // Zeros after the last entry are fine.
+    let mut bytes = good;
+    bytes.resize(bytes.len() + 5000, 0);
+    fs::write(&path, bytes).unwrap();
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    crate::vlog::rewrite_for_test(&db.inner, first).unwrap();
+    assert!(!db.inner.vlog.sorted_fids().contains(&first));
+    assert_eq!(readable(&db), 100);
+    db.close().unwrap();
+}
