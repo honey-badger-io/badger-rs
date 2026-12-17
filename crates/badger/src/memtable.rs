@@ -15,7 +15,6 @@
 //!   which the flush path calls once the L0 table is safely recorded. Without
 //!   that, dropping a memtable just closes its WAL (e.g. on DB close, or in
 //!   read-only mode).
-//! - The L0 bytes-written metric is not recorded yet.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use crate::error::{Error, Result, ResultExt};
 use crate::key_registry::KeyRegistry;
 use crate::log_file::LogFile;
+use crate::metrics;
 use crate::options::Options;
 use crate::skl::{MAX_NODE_SIZE, Skiplist};
 use crate::structs::{BIT_FIN_TXN, Entry};
@@ -53,6 +53,7 @@ pub struct MemTable {
     wal: Option<Mutex<Wal>>,
     max_version: AtomicU64,
     mem_table_size: u64,
+    metrics_enabled: bool,
     delete_wal: AtomicBool,
 }
 
@@ -87,6 +88,7 @@ impl MemTable {
             wal: None,
             max_version: AtomicU64::new(0),
             mem_table_size: opt.mem_table_size,
+            metrics_enabled: opt.metrics_enabled,
             delete_wal: AtomicBool::new(false),
         };
         if opt.in_memory {
@@ -177,6 +179,9 @@ impl MemTable {
         }
         self.sl.put(key, value);
         self.max_version.fetch_max(parse_ts(key), Ordering::Relaxed);
+        // The size estimate of Go's entries: 2 bytes of meta.
+        let size = key.len() + value.value.len() + 2;
+        metrics::add(self.metrics_enabled, metrics::BYTES_WRITTEN_L0, size as u64);
         Ok(())
     }
 

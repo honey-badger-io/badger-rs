@@ -26,6 +26,7 @@ use crate::error::{Error, Result, ResultExt};
 use crate::iterator::IteratorOptions;
 use crate::key_registry::KeyRegistry;
 use crate::manifest::{Manifest, new_create_change, new_delete_change};
+use crate::metrics;
 use crate::options::Options;
 use crate::table::{
     BlockCache, ConcatIterator, IndexCache, Table, TableOptions, new_filename, parse_file_id,
@@ -53,6 +54,7 @@ pub(crate) fn base_table_options(
         zstd_compression_level: opt.zstd_compression_level,
         block_cache,
         index_cache,
+        metrics_enabled: opt.metrics_enabled,
     }
 }
 
@@ -89,6 +91,7 @@ pub struct LevelInfo {
 
 pub(crate) struct LevelsController {
     pub(crate) levels: Vec<LevelHandler>,
+    metrics_enabled: bool,
     next_file_id: AtomicU64,
     pub(crate) cstatus: Mutex<CompactStatus>,
     /// The flush thread waits on this while L0 has too many tables; it is
@@ -107,9 +110,12 @@ impl LevelsController {
         registry: &KeyRegistry,
         base: &TableOptions,
     ) -> Result<LevelsController> {
-        let levels: Vec<_> = (0..opt.max_levels).map(LevelHandler::new).collect();
+        let levels: Vec<_> = (0..opt.max_levels)
+            .map(|l| LevelHandler::new(l, opt.metrics_enabled))
+            .collect();
         let lc = LevelsController {
             levels,
+            metrics_enabled: opt.metrics_enabled,
             next_file_id: AtomicU64::new(1),
             cstatus: Mutex::new(CompactStatus::new(opt.max_levels)),
             l0_stall_lock: Mutex::new(()),
@@ -191,12 +197,17 @@ impl LevelsController {
             else {
                 continue;
             };
+            let read = vs.value.len() as u64;
+            metrics::add(self.metrics_enabled, metrics::BYTES_READ_LSM, read);
             if vs.version == version {
                 return Ok(Some(vs));
             }
             if max_vs.as_ref().is_none_or(|m| m.version < vs.version) {
                 max_vs = Some(vs);
             }
+        }
+        if max_vs.as_ref().is_some_and(|vs| !vs.value.is_empty()) {
+            metrics::add(self.metrics_enabled, metrics::GETS_WITH_RESULTS, 1);
         }
         Ok(max_vs)
     }
@@ -438,13 +449,15 @@ impl LevelState {
 /// The tables of one level (Go's `levelHandler`).
 pub(crate) struct LevelHandler {
     pub(crate) level: usize,
+    metrics_enabled: bool,
     state: RwLock<LevelState>,
 }
 
 impl LevelHandler {
-    fn new(level: usize) -> Self {
+    fn new(level: usize, metrics_enabled: bool) -> Self {
         LevelHandler {
             level,
+            metrics_enabled,
             state: RwLock::new(LevelState::default()),
         }
     }
@@ -590,9 +603,12 @@ impl LevelHandler {
         let hash = bloom::hash(parse_key(key));
         let mut max_vs: Option<OwnedValueStruct> = None;
         for t in self.tables_for_key(key) {
+            let metered = self.metrics_enabled;
             if t.does_not_have(hash) {
+                metrics::add_level(metered, metrics::BLOOM_HITS, self.level, 1);
                 continue;
             }
+            metrics::add_level(metered, metrics::LSM_GETS, self.level, 1);
             let mut it = t.iter(false, true);
             it.seek(key);
             if let Some(e) = it.error() {

@@ -98,6 +98,8 @@ pub struct Options {
     pub read_only: bool,
     pub compression: CompressionType,
     pub in_memory: bool,
+    /// Report metrics, if the crate is built with the `metrics` feature (see
+    /// [`crate::metrics`]).
     pub metrics_enabled: bool,
     /// Number of threads a `Stream` uses.
     pub num_goroutines: usize,
@@ -110,6 +112,8 @@ pub struct Options {
     pub table_size_multiplier: usize,
     pub max_levels: usize,
 
+    /// Go's dynamic value threshold, which is not ported: anything but 0 is
+    /// refused when opening the DB.
     pub vlog_percentile: f64,
     pub value_threshold: u64,
     pub num_memtables: usize,
@@ -252,6 +256,7 @@ with_methods! {
     with_level_size_multiplier => level_size_multiplier: usize;
     with_table_size_multiplier => table_size_multiplier: usize;
     with_max_levels => max_levels: usize;
+    /// Not supported: see [`Options::vlog_percentile`].
     with_vlog_percentile => vlog_percentile: f64;
     /// Values of at least this many bytes go to the value log.
     with_value_threshold => value_threshold: u64;
@@ -292,8 +297,12 @@ impl Options {
         if self.in_memory && (has_dir(&self.dir) || has_dir(&self.value_dir)) {
             return invalid("Cannot use badger in Disk-less mode with Dir or ValueDir set".into());
         }
-        if !(0.0..=1.0).contains(&self.vlog_percentile) {
-            return invalid("vlogPercentile must be within range of 0.0-1.0".into());
+        if self.vlog_percentile != 0.0 {
+            return invalid(
+                "vlog_percentile (the dynamic value threshold) is not supported; \
+                 set value_threshold instead"
+                    .into(),
+            );
         }
         if self.value_threshold > MAX_VALUE_THRESHOLD {
             return invalid(format!(
@@ -367,6 +376,16 @@ mod tests {
                 .check_and_set()
                 .is_err()
         );
+        assert!(
+            Options::new("/d")
+                .with_vlog_percentile(0.0)
+                .check_and_set()
+                .is_ok()
+        );
+        for p in [0.5, 1.0, -1.0, f64::NAN] {
+            let err = Options::new("/d").with_vlog_percentile(p).check_and_set();
+            assert!(matches!(err, Err(Error::InvalidOptions(_))), "{p}");
+        }
         let mut mem = Options::new("").with_in_memory(true);
         mem.check_and_set().unwrap();
         assert_eq!(mem.value_threshold, i32::MAX as u64);

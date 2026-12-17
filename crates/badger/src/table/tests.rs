@@ -547,6 +547,15 @@ fn in_memory_table_block_error_is_not_a_panic() {
     let t = Table::open_in_memory(data, src.id() + 1_000_000, opts).unwrap();
     assert!(t.block(0, false).is_err());
     assert_eq!(t.filename(), id_to_filename(src.id() + 1_000_000));
+
+    // A reverse seek into it reports the error, instead of carrying on in
+    // the block the iterator was in before.
+    let mut it = t.iter(true, false);
+    it.rewind();
+    assert!(it.valid());
+    it.seek(src.smallest());
+    assert!(!it.valid());
+    assert!(it.error().is_some());
 }
 
 #[test]

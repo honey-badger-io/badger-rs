@@ -92,6 +92,19 @@ impl MmapFile {
     /// by the directory lock, and the DB never maps one file twice (a second
     /// `MmapFile` truncating it would leave the first one's pages beyond the
     /// end of the file).
+    /// A private in-memory copy of `data` that reads like an open file, to
+    /// fuzz the log decoder without touching the disk.
+    #[cfg(any(all(test, not(miri)), fuzzing))]
+    pub(crate) fn in_memory(data: &[u8]) -> Result<Self> {
+        let mut map = MmapMut::map_anon(data.len())?;
+        map.copy_from_slice(data);
+        Ok(MmapFile {
+            map: Some(Map::Rw(map)),
+            file: File::open("/dev/null")?,
+            path: PathBuf::from("in-memory"),
+        })
+    }
+
     fn map(file: &File, read_only: bool) -> std::io::Result<Map> {
         Ok(if read_only {
             // SAFETY: see above.

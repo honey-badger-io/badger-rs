@@ -34,7 +34,7 @@ use crate::pb;
 use crate::structs::{BIT_FIN_TXN, BIT_TXN, Entry, Header, ValuePointer};
 use crate::util::MmapFile;
 use crate::util::encrypt::{BLOCK_SIZE, xor_block_alloc, xor_block_stream};
-use crate::util::keys::parse_ts;
+use crate::util::keys::{TS_SIZE, parse_ts};
 use crate::util::varint::MAX_VARINT_LEN64;
 
 /// Size of the file header: key id (8) and base IV (12). Go's `vlogHeaderSize`.
@@ -43,8 +43,9 @@ pub const VLOG_HEADER_SIZE: u32 = 20;
 /// Size of the CRC after each entry.
 const CRC_SIZE: usize = 4;
 
-/// Keys must fit in a `u16` (replay treats longer ones as corruption).
-const MAX_KEY_LEN: u32 = 1 << 16;
+/// Keys end in an 8-byte version and must fit in a `u16`. Replay treats
+/// anything else as corruption, so the log ends there.
+const KEY_LEN: std::ops::RangeInclusive<u32> = TS_SIZE as u32..=u16::MAX as u32;
 
 /// See the module docs.
 pub struct LogFile {
@@ -87,17 +88,38 @@ impl LogFile {
             }
             return Ok((lf, true));
         }
-        if lf.size < VLOG_HEADER_SIZE {
-            // Corrupt or empty; replay truncates and the caller rebuilds it.
-            return Ok((lf, false));
-        }
-        let data = lf.mmap.data();
-        let key_id = u64::from_be_bytes(data[..8].try_into().unwrap());
-        lf.base_iv.copy_from_slice(&data[8..20]);
-        lf.data_key = registry
-            .data_key(key_id)
-            .with_context(|| format!("While opening vlog file {fid}"))?;
+        lf.read_file_header(registry)?;
         Ok((lf, false))
+    }
+
+    /// Reads the key id and base IV at the start of an existing file.
+    fn read_file_header(&mut self, registry: &KeyRegistry) -> Result<()> {
+        if self.size < VLOG_HEADER_SIZE {
+            // Corrupt or empty; replay truncates and the caller rebuilds it.
+            return Ok(());
+        }
+        let data = self.mmap.data();
+        let key_id = u64::from_be_bytes(data[..8].try_into().unwrap());
+        self.base_iv.copy_from_slice(&data[8..20]);
+        self.data_key = registry
+            .data_key(key_id)
+            .with_context(|| format!("While opening vlog file {}", self.fid))?;
+        Ok(())
+    }
+
+    /// Opens a private copy of a log file's bytes (see [`crate::fuzz`]).
+    #[cfg(any(all(test, not(miri)), fuzzing))]
+    pub(crate) fn from_bytes(data: &[u8], registry: &KeyRegistry) -> Result<LogFile> {
+        let mut lf = LogFile {
+            mmap: MmapFile::in_memory(data)?,
+            fid: 1,
+            size: data.len() as u32,
+            data_key: None,
+            base_iv: [0; 12],
+            write_at: VLOG_HEADER_SIZE,
+        };
+        lf.read_file_header(registry)?;
+        Ok(lf)
     }
 
     /// Writes the file header (Go's `bootstrap`).
@@ -342,12 +364,9 @@ impl LogFile {
         let mut valid_end = offset;
         let mut txn: Vec<(Entry, ValuePointer)> = Vec::new();
 
-        loop {
-            let e = match self.read_entry(data, record_offset)? {
-                Some(e) if !e.key.is_empty() => e,
-                // End of file, a truncated or corrupt entry, or a zeroed one.
-                _ => break,
-            };
+        // Ends at the end of the file, or at a truncated, corrupt or zeroed
+        // entry.
+        while let Some(e) = self.read_entry(data, record_offset)? {
             let vp = ValuePointer {
                 fid: self.fid,
                 len: (e.hlen + e.key.len() + e.value.len() + CRC_SIZE) as u32,
@@ -395,7 +414,7 @@ impl LogFile {
 
     /// Reads and checks the entry at `offset` (Go's `safeRead.Entry`).
     /// `Ok(None)` means the end of the valid log: end of file, a truncated
-    /// entry, an oversized key or a CRC mismatch. A malformed varint is an
+    /// entry, a key of an impossible length or a CRC mismatch. A malformed varint is an
     /// error, as in Go.
     fn read_entry(&self, data: &[u8], offset: u32) -> Result<Option<Entry>> {
         let Some(buf) = data.get(offset as usize..) else {
@@ -404,7 +423,7 @@ impl LogFile {
         let Some((h, hlen)) = read_header(buf)? else {
             return Ok(None);
         };
-        if h.klen > MAX_KEY_LEN {
+        if !KEY_LEN.contains(&h.klen) {
             return Ok(None);
         }
         let kv_end = hlen + h.klen as usize + h.vlen as usize;

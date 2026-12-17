@@ -19,6 +19,9 @@
 //! into a deleted file afterwards, as in Go: reading their values (only an
 //! all-versions iteration can) fails.
 //!
+//! A file with a corrupt entry is not deleted: GC fails instead (Go drops the
+//! entries after the corrupt one).
+//!
 //! Differences from Go: each file sits behind an `RwLock` that the writer
 //! takes for every append (Go appends without it, guarded by the write
 //! offset); readers hold the read side while they use the value. The value
@@ -39,6 +42,7 @@ use crate::error::{Error, Result, ResultExt};
 use crate::iterator::is_deleted_or_expired;
 use crate::key_registry::KeyRegistry;
 use crate::log_file::{LogFile, VLOG_HEADER_SIZE};
+use crate::metrics;
 use crate::options::Options;
 use crate::structs::{BIT_FIN_TXN, BIT_TXN, BIT_VALUE_POINTER, Entry, Header, ValuePointer};
 use crate::util::OwnedValueStruct;
@@ -80,6 +84,7 @@ pub(crate) struct ValueLog {
     in_memory: bool,
     sync_writes: bool,
     verify_value_checksum: bool,
+    metrics_enabled: bool,
     file_size: u64,
     max_entries: u32,
     /// `None` in read-only and in-memory mode.
@@ -110,6 +115,7 @@ impl ValueLog {
             in_memory: opt.in_memory,
             sync_writes: opt.sync_writes,
             verify_value_checksum: opt.verify_value_checksum,
+            metrics_enabled: opt.metrics_enabled,
             file_size: opt.value_log_file_size,
             max_entries: opt.value_log_max_entries,
             discard_stats: None,
@@ -245,7 +251,8 @@ impl ValueLog {
         let lf = self.file(vp.fid)?;
         if !self.read_only && vp.fid == self.max_fid.load(Ordering::Acquire) {
             let woffset = self.writable_offset.load(Ordering::Acquire);
-            if vp.offset >= woffset {
+            // If the file was rotated since, the offset is the new file's.
+            if vp.offset >= woffset && vp.fid == self.max_fid.load(Ordering::Acquire) {
                 return Err(Error::corruption(format!(
                     "Invalid value pointer offset: {} greater than current offset: {woffset}",
                     vp.offset
@@ -263,38 +270,16 @@ impl ValueLog {
         vp: ValuePointer,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R> {
-        let buf = lf.read(vp)?;
-        if buf.len() < 4 {
-            return Err(Error::corruption(format!("Invalid read: vp: {vp:?}")));
+        let res = read_value(lf, vp, self.verify_value_checksum, f);
+        metrics::add(self.metrics_enabled, metrics::VLOG_READS, 1);
+        if res.is_ok() {
+            metrics::add(
+                self.metrics_enabled,
+                metrics::BYTES_READ_VLOG,
+                vp.len as u64,
+            );
         }
-        if self.verify_value_checksum {
-            let (data, crc) = buf.split_at(buf.len() - 4);
-            let expected = u32::from_be_bytes(crc.try_into().unwrap());
-            let actual = crc32c::crc32c(data);
-            if actual != expected {
-                return Err(Error::ChecksumMismatch {
-                    actual: actual as u64,
-                    expected: expected as u64,
-                })
-                .with_context(|| format!("value corrupted for vp: {vp:?}"));
-            }
-        }
-        let (h, hlen) = Header::decode(buf)?;
-        let kv = &buf[hlen..];
-        let kv: Cow<'_, [u8]> = if lf.encryption_enabled() {
-            Cow::Owned(lf.decrypt_kv(kv, vp.offset)?)
-        } else {
-            Cow::Borrowed(kv)
-        };
-        let (klen, vlen) = (h.klen as usize, h.vlen as usize);
-        let Some(value) = kv.get(klen..klen + vlen) else {
-            return Err(Error::corruption(format!(
-                "Invalid read: Len: {} read at:[{klen}:{}]",
-                kv.len(),
-                klen + vlen
-            )));
-        };
-        Ok(f(value))
+        res
     }
 
     /// Checks that no request would push a file past the 4 GiB offset limit,
@@ -345,7 +330,7 @@ impl ValueLog {
         let mut all_ptrs = Vec::with_capacity(reqs.len());
         for entries in reqs.iter_mut() {
             let mut ptrs = Vec::with_capacity(entries.len());
-            let mut written = 0;
+            let (mut written, mut bytes) = (0, 0);
             for e in entries.iter_mut() {
                 if e.skip_vlog_and_set_threshold(threshold) {
                     ptrs.push(ValuePointer::default());
@@ -369,7 +354,10 @@ impl ValueLog {
                     offset,
                 });
                 written += 1;
+                bytes += len as u64;
             }
+            metrics::add(self.metrics_enabled, metrics::VLOG_WRITES, written as u64);
+            metrics::add(self.metrics_enabled, metrics::BYTES_WRITTEN_VLOG, bytes);
             self.num_entries_written
                 .fetch_add(written, Ordering::Relaxed);
             all_ptrs.push(ptrs);
@@ -558,6 +546,47 @@ impl ValueLog {
     }
 }
 
+/// Decodes the entry `vp` points at in `lf` and passes its value to `f`.
+pub(crate) fn read_value<R>(
+    lf: &LogFile,
+    vp: ValuePointer,
+    verify_checksum: bool,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<R> {
+    let buf = lf.read(vp)?;
+    if buf.len() < 4 {
+        return Err(Error::corruption(format!("Invalid read: vp: {vp:?}")));
+    }
+    if verify_checksum {
+        let (data, crc) = buf.split_at(buf.len() - 4);
+        let expected = u32::from_be_bytes(crc.try_into().unwrap());
+        let actual = crc32c::crc32c(data);
+        if actual != expected {
+            return Err(Error::ChecksumMismatch {
+                actual: actual as u64,
+                expected: expected as u64,
+            })
+            .with_context(|| format!("value corrupted for vp: {vp:?}"));
+        }
+    }
+    let (h, hlen) = Header::decode(buf)?;
+    let kv = &buf[hlen..];
+    let kv: Cow<'_, [u8]> = if lf.encryption_enabled() {
+        Cow::Owned(lf.decrypt_kv(kv, vp.offset)?)
+    } else {
+        Cow::Borrowed(kv)
+    };
+    let (klen, vlen) = (h.klen as usize, h.vlen as usize);
+    let Some(value) = kv.get(klen..klen + vlen) else {
+        return Err(Error::corruption(format!(
+            "Invalid read: Len: {} read at:[{klen}:{}]",
+            kv.len(),
+            klen + vlen
+        )));
+    };
+    Ok(f(value))
+}
+
 /// Runs value log GC once (Go's `runGC`): rewrites the file with the most
 /// discardable data, if it has at least `discard_ratio` of it.
 pub(crate) fn run_gc(db: &DbInner, discard_ratio: f64) -> Result<()> {
@@ -635,7 +664,7 @@ fn rewrite(db: &DbInner, fid: u32, lf: &SharedFile) -> Result<()> {
     let (mut count, mut moved) = (0usize, 0usize);
     {
         let file = lf.read().unwrap();
-        file.iterate(0, |e, vp| {
+        let end = file.iterate(0, |e, vp| {
             count += 1;
             if count.is_multiple_of(100_000) {
                 log::debug!("Processing entry {count}");
@@ -713,6 +742,14 @@ fn rewrite(db: &DbInner, fid: u32, lf: &SharedFile) -> Result<()> {
             }
             Ok(())
         })?;
+        // Iteration stops at a corrupt entry. Deleting the file then would
+        // lose every live value after it (Go does). Zeros are just the end
+        // of a file whose truncation a crash undid.
+        if file.data()[end as usize..].iter().any(|&b| b != 0) {
+            return Err(Error::corruption(format!(
+                "value log file {fid} has a corrupt entry at offset {end}; not deleting it"
+            )));
+        }
     }
 
     // Write back in batches, halving them while they are too big.

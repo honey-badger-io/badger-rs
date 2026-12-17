@@ -2,7 +2,7 @@
 
 Port of [dgraph-io/badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6) to Rust.
 
-**Status:** Phase 7 done (2026-11-23). Next: Phase 8.
+**Status:** Phase 8 in progress (2026-12-17): everything is built; see "Still open" there.
 
 ## Decisions
 
@@ -416,6 +416,52 @@ Deviations and findings:
 - **Done when:** the corresponding Go tests are ported and pass; Go-produced backups load in Rust and the reverse.
 
 ### Phase 8: hardening
+Result: `tests/bank.rs` (Go's `bank test` with its stream and subscriber
+checks, plus value log values and GC running all the time; `make bank` runs it
+for 3 minutes), `fuzz/` with four `cargo-fuzz` targets (`make fuzz`),
+`tests/model.rs` (`proptest`), the `metrics` cargo feature (`src/metrics.rs`,
+Go's metric names; `metrics_test.go` ported) and benchmarks with a Go twin
+(`crates/badger/benches`, `make bench` / `make bench-go`).
+
+The fuzz harness is `src/fuzz.rs`, compiled only for fuzzing and tests. It
+recomputes checksums, so the fuzzers get past them. `cargo test` runs the same
+functions on the seeds (`fuzz/seeds`, cut from the Go fixtures), on mutations
+of them and on inputs that once crashed.
+
+Bugs found, all fixed with a regression test (Go has the first three):
+- **A read could race value log GC** (bank): GC moved a value and deleted its
+  file between `Txn::get` and `Item::value`. The read failed; Go returns an
+  *empty value*. `Item::value` now looks up where the value went. Iterators
+  are also counted before they collect their tables, not after.
+- **`drop_prefix` deleted keys outside the prefix** (model test): prefixes were
+  matched against internal keys, whose version starts with 0xff bytes, so
+  dropping `a\xff` also dropped `a`. Subscriptions, banned namespaces and
+  stream ranges had the same mistake; all use `has_prefix` now.
+- **GC lost values after a corrupt entry** (reading the code): iteration stops
+  there, and GC then deleted the file with the live values after it. It now
+  fails and keeps the file.
+- Corrupt tables and logs (fuzzing): keys too short to have a version, an
+  empty last block, and a snappy header that asks for gigabytes are errors
+  now. A decompressed block is limited to 256 MiB.
+- A reverse seek that hit a corrupt block carried on in the block the iterator
+  was in before (found next to a fuzzing crash).
+
+Deviations:
+- `vlog_percentile` other than 0 is refused with `InvalidOptions`.
+- In the bank test only the payer needs money. In Go both accounts do, so
+  empty accounts never recover and activity dies down.
+- Metrics go through the `metrics` facade instead of `expvar`; the key of an
+  `expvar.Map` is a `key` label.
+
+Still open:
+- The one-hour fuzz runs (`make fuzz`). Ten minutes per target were clean
+  after the fixes.
+- Running the benchmarks for both sides on an idle machine and writing the
+  results to `crates/badger/benches/README.md` (so far only smoke-tested),
+  then a profiling pass if time allows.
+- To decide: Go's `GetSequence`, `StreamDB`, `DB.Size`, the cache metrics and
+  `PrintHistogram` are not ported. Port them or list them as out of scope.
+
 - `bank` consistency test (Go's `badger/cmd/bank.go`), as a library test.
 - `cargo-fuzz` on the decoders (block, index, vlog header, manifest): corrupt input must
   give an error, never a panic or a huge allocation. Seed the corpora from the Go fixtures.

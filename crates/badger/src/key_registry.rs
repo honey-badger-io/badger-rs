@@ -87,6 +87,16 @@ impl KeyRegistry {
         }
     }
 
+    /// A registry holding exactly `key`, so fuzzing is deterministic.
+    #[cfg(any(all(test, not(miri)), fuzzing))]
+    pub(crate) fn with_key(key: pb::DataKey) -> Self {
+        let reg = Self::empty(KeyRegistryOptions::default());
+        let mut inner = reg.inner.write().unwrap();
+        inner.data_keys.insert(key.key_id, Arc::new(key));
+        drop(inner);
+        reg
+    }
+
     /// Opens the registry in `opt.dir`, creating it if missing (unless read-only).
     pub fn open(opt: KeyRegistryOptions) -> Result<Self> {
         if !matches!(opt.encryption_key.len(), 0 | 16 | 24 | 32) {

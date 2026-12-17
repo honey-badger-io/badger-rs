@@ -11,7 +11,7 @@ use prost::Message;
 use crate::error::{Error, Result, ResultExt};
 use crate::pb;
 use crate::util::checksum::verify_checksum;
-use crate::util::keys::compare_keys;
+use crate::util::keys::{TS_SIZE, compare_keys};
 use crate::util::value::ValueStruct;
 use crate::util::varint::uvarint;
 
@@ -118,6 +118,15 @@ impl Block {
         let cs = pb::Checksum::decode(&self.checksum[..])
             .context("unable to unmarshal checksum for block")?;
         verify_checksum(&self.data, &cs)
+    }
+
+    /// The bytes [`Block::parse`] was given.
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn raw(&self) -> Vec<u8> {
+        let mut raw = self.data.to_vec();
+        raw.extend_from_slice(&self.checksum);
+        raw.extend_from_slice(&(self.checksum.len() as u32).to_be_bytes());
+        raw
     }
 
     fn entries(&self) -> &[u8] {
@@ -263,6 +272,11 @@ impl BlockIterator {
             .extend_from_slice(&data[base_start..base_start + overlap]);
         self.key
             .extend_from_slice(&data[start + ENTRY_HEADER_SIZE..value_off]);
+
+        // Comparing keys needs their versions.
+        if self.key.len() < TS_SIZE {
+            return Err(bad("key without a version"));
+        }
 
         // Decode the ValueStruct once here, so value() cannot fail.
         let v = &data[value_off..end];
