@@ -612,7 +612,7 @@ impl LevelHandler {
             let mut it = t.iter(false, true);
             it.seek(key);
             if let Some(e) = it.error() {
-                return Err(Error::corruption(format!("{}: {e}", t.filename())));
+                return Err(e);
             }
             if !it.valid() || !same_key(key, it.key()) {
                 continue;

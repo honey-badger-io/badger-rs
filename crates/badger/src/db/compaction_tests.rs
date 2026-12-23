@@ -1010,3 +1010,234 @@ fn key_range_of_tables() {
         assert_eq!(kr.right, key_with_ts(b"d", 0));
     });
 }
+
+fn corrupt_opts(dir: &std::path::Path) -> Options {
+    opts(dir)
+        .with_compression(CompressionType::Snappy)
+        .with_num_level_zero_tables(1)
+        .with_num_level_zero_tables_stall(20)
+}
+
+/// Writes key0000..key0999 as one L0 table of its own.
+fn write_l0_table(dir: &std::path::Path, value: &str) {
+    let db = DB::open(corrupt_opts(dir)).unwrap();
+    let mut wb = db.new_write_batch();
+    for i in 0..1000 {
+        wb.set(format!("key{i:04}"), format!("{value}-{i:0>60}"))
+            .unwrap();
+    }
+    wb.flush().unwrap();
+    db.close().unwrap();
+}
+
+/// The L0 table files, oldest first.
+fn sst_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "sst"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Zeroes some bytes in the middle of a table, so that a block or two of it
+/// do not decompress.
+fn corrupt_middle(path: &std::path::Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid..mid + 1000].fill(0);
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn readable(db: &DB) -> usize {
+    db.view(|txn| {
+        Ok((0..1000)
+            .filter(|i| txn.get(format!("key{i:04}").as_bytes()).is_ok())
+            .count())
+    })
+    .unwrap()
+}
+
+/// A compaction that cannot read a block fails and keeps its tables. (Go
+/// takes the block for the end of the table, then deletes the table with
+/// every readable key after it.)
+#[test]
+fn compaction_keeps_a_table_with_a_corrupt_block() {
+    let dir = tempfile::tempdir().unwrap();
+    write_l0_table(dir.path(), "v");
+    let files = sst_files(dir.path());
+    assert_eq!(files.len(), 1);
+    corrupt_middle(&files[0]);
+
+    let db = DB::open(corrupt_opts(dir.path())).unwrap();
+    let compact = || lc(&db).do_compact(&db.inner, 0, CompactionPriority::new(0, 1.0));
+    let err = compact().unwrap_err();
+    assert!(err.to_string().contains(".sst"), "{err}");
+    assert_eq!(sst_files(dir.path()), files);
+    let n = readable(&db);
+    assert!((800..1000).contains(&n), "{n}");
+    // The table is set aside now, not tried over and over.
+    assert!(!compact().unwrap());
+
+    // Everything else that needs all the keys fails too.
+    let err = db.drop_prefix(&[b"key01"]).unwrap_err();
+    assert!(err.to_string().contains(".sst"), "{err}");
+    let err = db.backup(&mut Vec::new(), 0).unwrap_err();
+    assert!(err.to_string().contains(".sst"), "{err}");
+    assert_eq!(sst_files(dir.path()), files);
+    assert_eq!(readable(&db), n);
+    db.close().unwrap();
+}
+
+/// Iteration ends at a corrupt block and says so. It does not go on with
+/// older versions of the keys that cannot be read.
+#[test]
+fn iterator_reports_a_corrupt_block() {
+    let dir = tempfile::tempdir().unwrap();
+    write_l0_table(dir.path(), "old");
+    write_l0_table(dir.path(), "new");
+    let files = sst_files(dir.path());
+    assert_eq!(files.len(), 2);
+    corrupt_middle(&files[1]);
+
+    let db = DB::open(corrupt_opts(dir.path())).unwrap();
+    for reverse in [false, true] {
+        for all_versions in [false, true] {
+            db.view(|txn| {
+                let mut it = txn.iter(IteratorOptions {
+                    reverse,
+                    all_versions,
+                    ..Default::default()
+                });
+                let (mut n, mut old) = (0, 0);
+                it.rewind();
+                while it.valid() {
+                    assert!(it.error().is_none());
+                    n += 1;
+                    old += it.item().value(|v| v.starts_with(b"old") as usize)?;
+                    it.next();
+                }
+                assert!(it.error().is_some());
+                assert!(n > 100, "{n}");
+                if !all_versions {
+                    assert!(n < 1000 && old == 0, "{n} {old}");
+                }
+                // A range that ends before the corrupt block is fine.
+                let mut it = txn.iter(IteratorOptions {
+                    prefix: b"key00".to_vec(),
+                    ..Default::default()
+                });
+                let mut n = 0;
+                it.rewind();
+                while it.valid() {
+                    n += 1;
+                    it.next();
+                }
+                assert!(n == 100 && it.error().is_none(), "{n}");
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    db.close().unwrap();
+}
+
+/// A corrupt L0 table keeps L0 from going down, but the newer tables are
+/// still merged with each other, which puts off a write stall.
+#[test]
+fn l0_compacts_around_a_corrupt_table() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..5 {
+        write_l0_table(dir.path(), &format!("v{i}"));
+    }
+    let files = sst_files(dir.path());
+    assert_eq!(files.len(), 5);
+    corrupt_middle(&files[0]);
+    // Tables from the last 10 seconds are not merged within L0.
+    for f in &files {
+        let f = std::fs::File::options().write(true).open(f).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+
+    let db = DB::open(corrupt_opts(dir.path())).unwrap();
+    let compact = || lc(&db).do_compact(&db.inner, 0, CompactionPriority::new(0, 1.0));
+    assert!(compact().is_err());
+    assert_eq!(tables(&db, 0).len(), 5);
+    assert!(compact().unwrap());
+    assert_eq!(tables(&db, 0).len(), 2);
+    assert!(files[0].exists());
+    let v = db.view(|txn| txn.get(b"key0500")?.value_copy()).unwrap();
+    assert!(v.starts_with(b"v4"));
+    db.close().unwrap();
+}
+
+/// Below L0, a corrupt table fails the splits that read it. Nothing is
+/// discarded then, though other splits worked; and compactions that do not
+/// need the table still run.
+#[test]
+fn compaction_below_l0_with_a_corrupt_table() {
+    run_managed(opts, |db| {
+        // Six tables in L6 whose values are in value log file 1.
+        for i in 0..6u32 {
+            let vp = crate::structs::ValuePointer {
+                fid: 1,
+                len: 100,
+                offset: 0,
+            }
+            .encode();
+            let topt = TableOptions {
+                block_size: 1024,
+                bloom_false_positive: 0.01,
+                ..Default::default()
+            };
+            let mut b = TableBuilder::new(topt.clone());
+            for k in 0..200 {
+                let vs = ValueStruct {
+                    meta: crate::structs::BIT_VALUE_POINTER,
+                    value: &vp,
+                    ..Default::default()
+                };
+                b.add(&key_with_ts(format!("t{i}k{k:03}").as_bytes(), 1), vs, 100);
+            }
+            let mut bytes = b.finish().unwrap().to_vec();
+            if i == 5 {
+                bytes[..200].fill(0); // in the first block
+            }
+            let path = new_filename(lc(db).reserve_file_id(), &db.inner.opt.dir);
+            std::fs::write(&path, bytes).unwrap();
+            add_to_level(db, Table::open(&path, topt).unwrap(), 6);
+        }
+        // Newer versions of the first and the last key, in L5.
+        let top = |db: &DB, keys: &[&str], ts| {
+            let t = build_table(db, |b| {
+                for k in keys {
+                    let vs = ValueStruct {
+                        value: b"new",
+                        ..Default::default()
+                    };
+                    b.add(&key_with_ts(k.as_bytes(), ts), vs, 0);
+                }
+            });
+            add_to_level(db, t, 5);
+        };
+        top(db, &["t0k000", "t5k199"], 5);
+        db.set_discard_ts(10);
+
+        let compact = || lc(db).do_compact(&db.inner, -1, CompactionPriority::new(5, 1.0));
+        assert!(compact().is_err());
+        assert_eq!((tables(db, 5).len(), tables(db, 6).len()), (1, 6));
+        assert_eq!(db.inner.vlog.discard_of(1), 0);
+        assert!(!compact().unwrap());
+        let err = db.flatten(1).unwrap_err();
+        assert!(err.to_string().contains("corrupt"), "{err}");
+
+        // Without the first table, one that does not reach the corrupt one.
+        lc(db).levels[5].write().tables.clear();
+        top(db, &["t0k000", "t0k001"], 6);
+        assert!(compact().unwrap());
+        assert_eq!(db.inner.vlog.discard_of(1), 200);
+        assert_eq!(tables(db, 5).len(), 0);
+    });
+}

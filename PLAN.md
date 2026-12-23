@@ -446,6 +446,12 @@ Bugs found, all fixed with a regression test (Go has the first three):
   now. A decompressed block is limited to 256 MiB.
 - A reverse seek that hit a corrupt block carried on in the block the iterator
   was in before (found next to a fuzzing crash).
+- **Compaction deleted readable data next to a corrupt block** (review, after
+  Phase 8): iterators could not report an error, so a bad block passed for the
+  end of its table, and the table was then deleted. `KvIterator::error` now
+  reports it. The compaction fails, keeps its tables, and later ones pass over
+  the corrupt table. Merges stop at an error, and streams, backups, merge
+  operators and `drop_prefix` return it; users check `Iterator::error`.
 
 Deviations:
 - `vlog_percentile` other than 0 is refused with `InvalidOptions`.
@@ -460,10 +466,6 @@ Still open:
 - Running the benchmarks for both sides on an idle machine and writing the
   results to `crates/badger/benches/README.md` (so far only smoke-tested),
   then a profiling pass if time allows.
-- Compaction loses readable data when a table has a corrupt block (found in
-  review, also before Phase 8): `KvIterator` cannot report an error, so the
-  merge takes the bad block for the end of the table and the table is deleted.
-  Scans end early without an error for the same reason.
 - To decide: Go's `GetSequence`, `StreamDB`, `DB.Size`, the cache metrics and
   `PrintHistogram` are not ported. Port them or list them as out of scope.
 

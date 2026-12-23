@@ -305,7 +305,7 @@ impl DB {
                 }
                 it.next();
             }
-            Ok(())
+            it.error().map_or(Ok(()), Err)
         })?;
         *self.inner.banned_namespaces.write().unwrap() = banned;
         Ok(())
@@ -490,7 +490,13 @@ impl DB {
             for r in results {
                 match r {
                     Ok(true) => success += 1,
-                    Ok(false) => last_err = Some(fill_tables_error()),
+                    Ok(false) => {
+                        last_err = Some(
+                            db.lc
+                                .corrupt_table_error()
+                                .unwrap_or_else(fill_tables_error),
+                        );
+                    }
                     Err(e) => {
                         log::warn!("While running doCompact with {cp:?}. Error: {e}");
                         last_err = Some(e);
@@ -648,7 +654,10 @@ impl DB {
                     ..Default::default()
                 });
                 it.rewind();
-                Ok(it.valid_for_prefix(prefix))
+                match it.error() {
+                    Some(e) => Err(e),
+                    None => Ok(it.valid_for_prefix(prefix)),
+                }
             })?;
             if found {
                 filtered.push(prefix.to_vec());

@@ -742,6 +742,9 @@ impl KvIterator for SimpleIterator {
             ..Default::default()
         }
     }
+    fn error(&self) -> Option<crate::error::Error> {
+        None
+    }
     fn valid(&self) -> bool {
         self.idx >= 0 && (self.idx as usize) < self.keys.len()
     }

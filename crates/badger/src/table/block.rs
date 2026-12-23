@@ -87,7 +87,9 @@ impl Block {
         }
         pos -= 4;
         let num_entries = be_u32(&raw, pos);
-        if num_entries > pos / 4 {
+        // Blocks are never written empty, but a zeroed trailer reads as one. It
+        // would pass for the end of the table.
+        if num_entries == 0 || num_entries > pos / 4 {
             return Err(bad("invalid entry count"));
         }
         let entries_end = pos - num_entries * 4;

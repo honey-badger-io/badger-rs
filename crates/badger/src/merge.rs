@@ -184,6 +184,9 @@ impl Shared {
             }
             it.next();
         }
+        if let Some(e) = it.error() {
+            return Err(e);
+        }
         Ok(merged)
     }
 

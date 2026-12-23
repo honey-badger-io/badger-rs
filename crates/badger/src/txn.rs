@@ -465,4 +465,8 @@ impl KvIterator for PendingWritesIterator {
     fn valid(&self) -> bool {
         self.next_idx < self.entries.len()
     }
+
+    fn error(&self) -> Option<Error> {
+        None
+    }
 }

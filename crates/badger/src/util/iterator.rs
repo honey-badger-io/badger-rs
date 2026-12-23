@@ -4,6 +4,7 @@
 //! Keys are internal keys (user key + version). Go's `Close` is `Drop` here.
 
 use super::value::ValueStruct;
+use crate::error::Error;
 
 pub trait KvIterator {
     /// Moves to the next entry (the previous one for reversed iterators).
@@ -17,6 +18,10 @@ pub trait KvIterator {
     /// The current value. Only meaningful while [`KvIterator::valid`].
     fn value(&self) -> ValueStruct<'_>;
     fn valid(&self) -> bool;
+    /// Why the iterator is not valid, if that is not simply reaching the end.
+    /// Whoever needs all the data must check this once `valid` is false: the
+    /// rest of it could not be read.
+    fn error(&self) -> Option<Error>;
 }
 
 impl<I: KvIterator + ?Sized> KvIterator for Box<I> {
@@ -37,5 +42,8 @@ impl<I: KvIterator + ?Sized> KvIterator for Box<I> {
     }
     fn valid(&self) -> bool {
         (**self).valid()
+    }
+    fn error(&self) -> Option<Error> {
+        (**self).error()
     }
 }

@@ -17,6 +17,9 @@
 //! - If value log GC moved an item's value and deleted the file before the
 //!   value is read, [`Item::value`] looks up where it went (Go logs an error
 //!   and returns an empty value).
+//! - A corrupt table ends the iteration, and [`Iterator::error`] tells. Go
+//!   carries on without the rest of that table, which hides keys and can show
+//!   old or deleted versions.
 //! - `Close` is `Drop`, and the borrow checker replaces Go's "unclosed
 //!   iterator" panic in `Txn.Discard`.
 
@@ -24,13 +27,14 @@ use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::DbInner;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::levels::BoxedIter;
 use crate::metrics;
 use crate::structs::{BIT_DELETE, BIT_DISCARD_EARLIER_VERSIONS, BIT_VALUE_POINTER, ValuePointer};
 use crate::table::{MergeIterator, Table};
 use crate::txn::Txn;
 use crate::util::bloom;
+use crate::util::iterator::KvIterator;
 use crate::util::keys::{key_with_ts, parse_key, parse_ts, same_key};
 use crate::util::value::ValueStruct;
 
@@ -344,6 +348,9 @@ impl IteratorOptions {
 ///     item.value(|v| println!("{:?} = {:?}", item.key(), v))?;
 ///     it.next();
 /// }
+/// if let Some(e) = it.error() {
+///     return Err(e); // there may be more items
+/// }
 /// ```
 pub struct Iterator<'t> {
     txn: &'t Txn<'t>,
@@ -412,6 +419,16 @@ impl<'t> Iterator<'t> {
         let item = self.data.front().expect("iterator is not valid");
         self.txn.add_read_key(&item.key);
         item
+    }
+
+    /// The error that ended the iteration, if it did not simply reach the
+    /// end. Check it once [`valid`](Iterator::valid) returns false: after an
+    /// error (say, a corrupt table) there may be items that were not seen.
+    pub fn error(&self) -> Option<Error> {
+        if !self.data.is_empty() {
+            return None;
+        }
+        self.iitr.as_ref().and_then(|i| i.error())
     }
 
     /// Whether the iterator points at an item (within the prefix, if any).
@@ -520,6 +537,10 @@ impl<'t> Iterator<'t> {
             }
             let item = Item::new(db, parse_key(key).to_vec(), parse_ts(key), vs);
             mi.next();
+            if self.opt.reverse && mi.error().is_some() {
+                // The key's newer versions may be in what cannot be read.
+                return false;
+            }
             if !self.opt.reverse || !mi.valid() {
                 self.data.push_back(item);
                 return true;

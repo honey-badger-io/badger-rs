@@ -133,6 +133,8 @@ pub struct Table {
     biggest: Vec<u8>,
     created_at: SystemTime,
     delete_on_drop: AtomicBool,
+    /// A block could not be read. Compactions pass over the table then.
+    corrupt: AtomicBool,
 }
 
 impl fmt::Debug for Table {
@@ -239,6 +241,7 @@ impl Table {
             biggest: Vec::new(),
             created_at,
             delete_on_drop: AtomicBool::new(false),
+            corrupt: AtomicBool::new(false),
         };
         t.init_index()
             .with_context(|| format!("failed to read index of {}", t.filename()))?;
@@ -451,6 +454,21 @@ impl Table {
             cache.insert(cache_key, Arc::clone(&block));
         }
         Ok(block)
+    }
+
+    /// Records that a block could not be read, and logs it the first time.
+    fn mark_corrupt(&self, e: &Error) {
+        if !self.corrupt.swap(true, Ordering::Relaxed) {
+            log::error!(
+                "Table {} is corrupt; compaction will leave it alone: {e}",
+                self.filename()
+            );
+        }
+    }
+
+    /// Whether a block of this table could not be read since it was opened.
+    pub(crate) fn is_corrupt(&self) -> bool {
+        self.corrupt.load(Ordering::Relaxed)
     }
 
     /// Decrypts `data`, whose last 16 bytes are the IV.

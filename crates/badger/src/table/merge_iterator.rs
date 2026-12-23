@@ -5,7 +5,12 @@
 //! the same internal key (same user key *and* version), the left side wins and
 //! the right side skips it, so earlier iterators take precedence. The DB passes
 //! memtables before tables, newest first.
+//!
+//! When one iterator fails, so does the merge. (In Go it carries on with the
+//! others, as if the failed one had ended. Older versions of the keys that
+//! could not be read, even deleted ones, would then show up.)
 
+use crate::error::Error;
 use crate::util::iterator::KvIterator;
 use crate::util::keys::compare_keys;
 use crate::util::value::ValueStruct;
@@ -14,12 +19,15 @@ type Boxed<'a> = Box<dyn KvIterator + 'a>;
 
 struct Node<'a> {
     valid: bool,
+    /// Not valid because of an error.
+    failed: bool,
     iter: Boxed<'a>,
 }
 
 impl Node<'_> {
     fn set_valid(&mut self) {
         self.valid = self.iter.valid();
+        self.failed = !self.valid && self.iter.error().is_some();
     }
     fn next(&mut self) {
         self.iter.next();
@@ -61,10 +69,12 @@ impl<'a> MergeIterator<'a> {
                 Some(Box::new(MergeIterator {
                     left: Node {
                         valid: false,
+                        failed: false,
                         iter: left,
                     },
                     right: Node {
                         valid: false,
+                        failed: false,
                         iter: right,
                     },
                     small_is_left: true,
@@ -176,6 +186,13 @@ impl KvIterator for MergeIterator<'_> {
     }
 
     fn valid(&self) -> bool {
-        self.small().valid
+        self.small().valid && !self.left.failed && !self.right.failed
+    }
+
+    fn error(&self) -> Option<Error> {
+        [&self.left, &self.right]
+            .into_iter()
+            .filter(|n| n.failed)
+            .find_map(|n| n.iter.error())
     }
 }

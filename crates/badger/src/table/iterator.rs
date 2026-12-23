@@ -38,11 +38,10 @@ impl TableIterator {
         &self.table
     }
 
-    /// The error that stopped iteration, if it was not simply reaching the end.
-    pub fn error(&self) -> Option<&Error> {
-        match &self.err {
-            Some(IterError::Err(e)) => Some(e),
-            _ => None,
+    /// Marks the table as corrupt if an error stopped the iterator.
+    fn note_error(&self) {
+        if let Some(IterError::Err(e)) = &self.err {
+            self.table.mark_corrupt(e);
         }
     }
 
@@ -191,6 +190,7 @@ impl KvIterator for TableIterator {
         } else {
             self.next_forward()
         }
+        self.note_error();
     }
 
     fn rewind(&mut self) {
@@ -199,6 +199,7 @@ impl KvIterator for TableIterator {
         } else {
             self.seek_to_first()
         }
+        self.note_error();
     }
 
     fn seek(&mut self, key: &[u8]) {
@@ -207,6 +208,7 @@ impl KvIterator for TableIterator {
         } else {
             self.seek_forward(key)
         }
+        self.note_error();
     }
 
     fn key(&self) -> &[u8] {
@@ -219,6 +221,16 @@ impl KvIterator for TableIterator {
 
     fn valid(&self) -> bool {
         self.err.is_none()
+    }
+
+    fn error(&self) -> Option<Error> {
+        match &self.err {
+            Some(IterError::Err(e)) => Some(Error::corruption(format!(
+                "table {}: {e}",
+                self.table.filename()
+            ))),
+            _ => None,
+        }
     }
 }
 
@@ -287,6 +299,10 @@ impl KvIterator for ConcatIterator {
         self.cur().is_some_and(|it| it.valid())
     }
 
+    fn error(&self) -> Option<Error> {
+        self.cur().and_then(|it| it.error())
+    }
+
     fn key(&self) -> &[u8] {
         self.cur().map(|it| it.key()).unwrap_or_default()
     }
@@ -324,7 +340,7 @@ impl KvIterator for ConcatIterator {
     fn next(&mut self) {
         let Some(it) = self.cur_mut() else { return };
         it.next();
-        if it.valid() {
+        if it.valid() || it.error().is_some() {
             return;
         }
         // Move on to the next table, skipping empty ones.
@@ -333,7 +349,7 @@ impl KvIterator for ConcatIterator {
             self.set_idx(if self.reversed { i - 1 } else { i + 1 });
             let Some(it) = self.cur_mut() else { return };
             it.rewind();
-            if it.valid() {
+            if it.valid() || it.error().is_some() {
                 return;
             }
         }
