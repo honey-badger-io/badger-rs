@@ -5,8 +5,13 @@
 //! the same internal key (same user key *and* version), the left side wins and
 //! the right side skips it, so earlier iterators take precedence. The DB passes
 //! memtables before tables, newest first.
+//!
+//! When one iterator fails, the merge goes on up to where that one's unread
+//! part starts, and fails there. (In Go it carries on with the others, as if
+//! the failed one had ended. Older versions of the keys that could not be
+//! read, even deleted ones, would then show up.)
 
-use crate::util::iterator::KvIterator;
+use crate::util::iterator::{KvIterator, Unreadable};
 use crate::util::keys::compare_keys;
 use crate::util::value::ValueStruct;
 
@@ -14,12 +19,15 @@ type Boxed<'a> = Box<dyn KvIterator + 'a>;
 
 struct Node<'a> {
     valid: bool,
+    /// Why it is not valid, if that is an error.
+    failed: Option<Unreadable>,
     iter: Boxed<'a>,
 }
 
 impl Node<'_> {
     fn set_valid(&mut self) {
         self.valid = self.iter.valid();
+        self.failed = if self.valid { None } else { self.iter.error() };
     }
     fn next(&mut self) {
         self.iter.next();
@@ -61,10 +69,12 @@ impl<'a> MergeIterator<'a> {
                 Some(Box::new(MergeIterator {
                     left: Node {
                         valid: false,
+                        failed: None,
                         iter: left,
                     },
                     right: Node {
                         valid: false,
+                        failed: None,
                         iter: right,
                     },
                     small_is_left: true,
@@ -176,6 +186,26 @@ impl KvIterator for MergeIterator<'_> {
     }
 
     fn valid(&self) -> bool {
-        self.small().valid
+        let small = self.small();
+        small.valid
+            && [&self.left, &self.right]
+                .into_iter()
+                .filter_map(|n| n.failed.as_ref())
+                .all(|u| u.is_past(small.key(), self.reverse))
+    }
+
+    fn error(&self) -> Option<Unreadable> {
+        if self.valid() {
+            return None;
+        }
+        // If both sides failed, the one whose unread part starts first.
+        let first = match (&self.left.failed, &self.right.failed) {
+            (Some(l), Some(r)) if !l.from.is_empty() && !r.is_past(&l.from, self.reverse) => {
+                &self.right
+            }
+            (Some(_), _) => &self.left,
+            (None, _) => &self.right,
+        };
+        first.iter.error()
     }
 }

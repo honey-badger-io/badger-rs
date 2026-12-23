@@ -55,7 +55,7 @@ use crate::util::bloom;
 use crate::util::checksum::verify_checksum;
 use crate::util::compression::decompress;
 use crate::util::encrypt::{BLOCK_SIZE as IV_SIZE, xor_block_alloc};
-use crate::util::keys::{TS_SIZE, compare_keys, has_prefix};
+use crate::util::keys::{TS_SIZE, compare_keys, has_prefix, parse_key};
 
 pub use block::Block;
 pub(crate) use block::{BlockIterator, IterError};
@@ -133,6 +133,8 @@ pub struct Table {
     biggest: Vec<u8>,
     created_at: SystemTime,
     delete_on_drop: AtomicBool,
+    /// A block could not be read. Compactions pass over the table then.
+    corrupt: AtomicBool,
 }
 
 impl fmt::Debug for Table {
@@ -239,6 +241,7 @@ impl Table {
             biggest: Vec::new(),
             created_at,
             delete_on_drop: AtomicBool::new(false),
+            corrupt: AtomicBool::new(false),
         };
         t.init_index()
             .with_context(|| format!("failed to read index of {}", t.filename()))?;
@@ -453,6 +456,31 @@ impl Table {
         Ok(block)
     }
 
+    /// Reads block `idx` and checks its checksum, whatever the checksum mode
+    /// (which may not have applied to a cached block).
+    fn verified_block(&self, idx: usize) -> Result<Arc<Block>> {
+        let block = self.block(idx, false)?;
+        block
+            .verify_checksum()
+            .with_context(|| format!("block {idx}"))?;
+        Ok(block)
+    }
+
+    /// Records that a block could not be read, and logs it the first time.
+    pub(crate) fn mark_corrupt(&self, e: &Error) {
+        if !self.corrupt.swap(true, Ordering::Relaxed) {
+            log::error!(
+                "Table {} is corrupt; compaction will leave it alone: {e}",
+                self.filename()
+            );
+        }
+    }
+
+    /// Whether a block of this table could not be read since it was opened.
+    pub(crate) fn is_corrupt(&self) -> bool {
+        self.corrupt.load(Ordering::Relaxed)
+    }
+
     /// Decrypts `data`, whose last 16 bytes are the IV.
     fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
         let key = self
@@ -489,6 +517,21 @@ impl Table {
         TableIterator::new(Arc::clone(self), reversed, use_cache)
     }
 
+    /// A forward iterator for compaction: it leaves the block cache alone and
+    /// always verifies checksums. Compaction would otherwise write damaged
+    /// data again under a new, valid checksum, and delete the evidence.
+    pub(crate) fn compaction_iter(self: &Arc<Self>) -> TableIterator {
+        TableIterator::new(Arc::clone(self), false, false).verified()
+    }
+
+    /// Whether the table may hold a version of `user_key`, whose
+    /// [`bloom::hash`] is `hash`, by its key range and bloom filter.
+    pub(crate) fn may_have(&self, user_key: &[u8], hash: u32) -> bool {
+        parse_key(&self.smallest) <= user_key
+            && user_key <= parse_key(&self.biggest)
+            && self.bloom_may_have(hash)
+    }
+
     /// Whether the bloom filter rules out a key with this hash
     /// ([`bloom::hash`] of the user key).
     pub fn does_not_have(&self, hash: u32) -> bool {
@@ -497,16 +540,21 @@ impl Table {
         }
         let count = |key| metrics::add_key(self.opts.metrics_enabled, metrics::BLOOM_HITS, key, 1);
         count("DoesNotHave_ALL");
-        let absent = self
-            .with_index(|ti| {
-                let filter = ti.bloom_filter().map(|b| b.bytes()).unwrap_or_default();
-                !bloom::may_contain(filter, hash)
-            })
-            .unwrap_or(false);
+        let absent = !self.bloom_may_have(hash);
         if absent {
             count("DoesNotHave_HIT");
         }
         absent
+    }
+
+    fn bloom_may_have(&self, hash: u32) -> bool {
+        self.cheap.bloom_filter_len == 0
+            || self
+                .with_index(|ti| {
+                    let filter = ti.bloom_filter().map(|b| b.bytes()).unwrap_or_default();
+                    bloom::may_contain(filter, hash)
+                })
+                .unwrap_or(true)
     }
 
     /// Splits the table into about `n` ranges, returning the first key of

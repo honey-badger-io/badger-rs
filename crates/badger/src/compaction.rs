@@ -18,7 +18,9 @@
 //! - **Dropping versions**: entries at or below the oracle's discard
 //!   timestamp may go: all but `num_versions_to_keep` versions, everything
 //!   below a delete, expiry or `discard_earlier_versions` marker. Deletes are
-//!   kept while a lower level may still hold older versions of the key.
+//!   kept while a table outside the compaction may still hold older versions
+//!   of the key (Go only looks at lower levels, but tables left behind in L0
+//!   can hold some too).
 //!   Dropped value pointers are counted in the discard stats for value log
 //!   GC.
 //!
@@ -45,6 +47,7 @@ use crate::structs::{
     BIT_DISCARD_EARLIER_VERSIONS, BIT_MERGE_ENTRY, BIT_VALUE_POINTER, ValuePointer,
 };
 use crate::table::{ConcatIterator, MergeIterator, Table, TableBuilder, new_filename};
+use crate::util::bloom;
 use crate::util::keys::{compare_keys, has_prefix, key_with_ts, parse_key, parse_ts, same_key};
 use crate::util::value::ValueStruct;
 use crate::util::{KvIterator, sync_dir};
@@ -284,7 +287,12 @@ pub(crate) struct CompactDef {
 }
 
 impl CompactDef {
-    fn all_tables(&self) -> Vec<Arc<Table>> {
+    /// Whether it would read a table known to be corrupt, and so fail.
+    fn has_corrupt_table(&self) -> bool {
+        self.top.iter().chain(&self.bot).any(|t| t.is_corrupt())
+    }
+
+    pub(crate) fn all_tables(&self) -> Vec<Arc<Table>> {
         self.top.iter().chain(&self.bot).cloned().collect()
     }
 }
@@ -303,6 +311,10 @@ pub(crate) fn contains_prefix(t: &Arc<Table>, prefix: &[u8]) -> bool {
         // The range covers the prefix, but a key with it may not exist.
         let mut it = t.iter(false, true);
         it.seek(&key_with_ts(prefix, u64::MAX));
+        if let Some(u) = it.error() {
+            // It may be in what cannot be read.
+            return !u.is_past_prefix(prefix, false, false);
+        }
         return it.valid() && has_prefix(it.key(), prefix);
     }
     false
@@ -325,7 +337,29 @@ impl LevelGuards<'_> {
     }
 }
 
+/// What compacting one split produced.
+#[derive(Default)]
+struct Subcompacted {
+    tables: Vec<Arc<Table>>,
+    /// Value log bytes per file that the dropped entries pointed at.
+    discard_stats: HashMap<u32, i64>,
+}
+
 impl LevelsController {
+    /// An error that names the tables known to be corrupt, if there are any.
+    /// They are why there may be nothing to compact.
+    pub(crate) fn corrupt_table_error(&self) -> Option<Error> {
+        let names: Vec<String> = self
+            .levels
+            .iter()
+            .flat_map(|l| l.read().tables.clone())
+            .filter(|t| t.is_corrupt())
+            .map(|t| t.filename())
+            .collect();
+        (!names.is_empty())
+            .then(|| Error::corruption(format!("cannot compact corrupt tables: {names:?}")))
+    }
+
     fn lock_levels(&self, cd: &CompactDef) -> LevelGuards<'_> {
         let this = self.levels[cd.this_level].read();
         let next = (cd.next_level != cd.this_level).then(|| self.levels[cd.next_level].read());
@@ -472,8 +506,14 @@ impl LevelsController {
             // The oldest tables first, as long as they overlap each other.
             let mut kr = KeyRange::default();
             let mut out = Vec::new();
+            // Corrupt tables stay, and so do newer ones that overlap them.
+            let mut staying: Vec<KeyRange> = Vec::new();
             for t in top {
                 let dkr = KeyRange::of_tables(std::slice::from_ref(t));
+                if t.is_corrupt() || staying.iter().any(|s| s.overlaps_with(&dkr)) {
+                    staying.push(dkr);
+                    continue;
+                }
                 if !kr.overlaps_with(&dkr) {
                     break;
                 }
@@ -482,6 +522,9 @@ impl LevelsController {
             }
             out
         };
+        if out.is_empty() {
+            return false;
+        }
         cd.this_range = KeyRange::of_tables(&out);
         cd.top = out;
         let next = guards.next();
@@ -492,6 +535,9 @@ impl LevelsController {
         } else {
             KeyRange::of_tables(&cd.bot)
         };
+        if cd.drop_prefixes.is_empty() && cd.has_corrupt_table() {
+            return false;
+        }
         self.cstatus.lock().unwrap().compare_and_add(cd)
     }
 
@@ -519,6 +565,14 @@ impl LevelsController {
                 .duration_since(t.created_at())
                 .is_ok_and(|age| age < Duration::from_secs(10));
             if recent {
+                break;
+            }
+            if t.is_corrupt() {
+                // It will never go, so the run may as well be after it.
+                if out.len() < 4 {
+                    out.clear();
+                    continue;
+                }
                 break;
             }
             if too_big || busy {
@@ -570,6 +624,9 @@ impl LevelsController {
             cd.top = vec![t];
             let (left, right) = overlapping_tables(&next.tables, &cd.this_range);
             cd.bot = next.tables[left..right].to_vec();
+            if cd.has_corrupt_table() {
+                continue;
+            }
             if cd.bot.is_empty() {
                 cd.next_range = cd.this_range.clone();
             } else {
@@ -609,7 +666,7 @@ impl LevelsController {
             while j < level_tables.len() {
                 let new_t = &level_tables[j];
                 total += new_t.size();
-                if total >= need_sz {
+                if total >= need_sz || new_t.is_corrupt() {
                     break;
                 }
                 cd.bot.push(Arc::clone(new_t));
@@ -623,7 +680,7 @@ impl LevelsController {
         cd.bot.clear();
         for t in sorted {
             // Nothing to clean if the data is newer than what reads can drop.
-            if t.max_version() > discard_ts {
+            if t.is_corrupt() || t.max_version() > discard_ts {
                 continue;
             }
             if now
@@ -701,35 +758,43 @@ impl LevelsController {
     ) -> Result<Vec<Arc<Table>>> {
         let n = cd.top.len() + cd.bot.len();
         let _compacting = metrics::CompactingTables::new(db.opt.metrics_enabled, n);
-        // Bottom tables made only of dropped prefixes can go without reading.
-        let valid: Vec<Arc<Table>> = cd
-            .bot
-            .iter()
-            .filter(|t| {
-                !cd.drop_prefixes
-                    .iter()
-                    .any(|p| has_prefix(t.smallest(), p) && has_prefix(t.biggest(), p))
-            })
-            .cloned()
-            .collect();
+        // Tables made only of dropped prefixes can go without reading, so even
+        // if they are corrupt. L0 tables are read if possible, to count what
+        // they have in the value log.
+        let not_dropped = |tables: &[Arc<Table>]| -> Vec<Arc<Table>> {
+            tables
+                .iter()
+                .filter(|t| {
+                    !cd.drop_prefixes
+                        .iter()
+                        .any(|p| has_prefix(t.smallest(), p) && has_prefix(t.biggest(), p))
+                })
+                .cloned()
+                .collect()
+        };
+        let mut top = cd.top.clone();
+        if cd.has_corrupt_table() {
+            top = not_dropped(&top);
+        }
+        let valid = not_dropped(&cd.bot);
         let new_iterator = || -> Option<Box<dyn KvIterator>> {
             let mut iters: Vec<Box<dyn KvIterator>> = Vec::new();
             if lev == 0 {
                 // Newest first: the merge prefers earlier iterators.
-                for t in cd.top.iter().rev() {
-                    iters.push(Box::new(t.iter(false, false)));
+                for t in top.iter().rev() {
+                    iters.push(Box::new(t.compaction_iter()));
                 }
-            } else if let Some(t) = cd.top.first() {
-                assert_eq!(cd.top.len(), 1);
-                iters.push(Box::new(t.iter(false, false)));
+            } else if let Some(t) = top.first() {
+                assert_eq!(top.len(), 1);
+                iters.push(Box::new(t.compaction_iter()));
             }
             if !valid.is_empty() {
-                iters.push(Box::new(ConcatIterator::new(valid.clone(), false, false)));
+                iters.push(Box::new(ConcatIterator::for_compaction(valid.clone())));
             }
             MergeIterator::merge(iters, false)
         };
 
-        let results: Vec<Result<Vec<Arc<Table>>>> = std::thread::scope(|s| {
+        let results: Vec<Result<Subcompacted>> = std::thread::scope(|s| {
             let handles: Vec<_> = cd
                 .splits
                 .iter()
@@ -739,7 +804,7 @@ impl LevelsController {
                         .name("badger-subcompact".into())
                         .spawn_scoped(s, move || match new_iterator() {
                             Some(it) => self.subcompact(db, it, kr, cd),
-                            None => Ok(Vec::new()),
+                            None => Ok(Subcompacted::default()),
                         })
                         .map_err(Error::from)
                 })
@@ -751,10 +816,16 @@ impl LevelsController {
         });
 
         let mut new_tables = Vec::new();
+        let mut discard_stats: HashMap<u32, i64> = HashMap::new();
         let mut first_err = None;
         for r in results {
             match r {
-                Ok(ts) => new_tables.extend(ts),
+                Ok(sub) => {
+                    new_tables.extend(sub.tables);
+                    for (fid, n) in sub.discard_stats {
+                        *discard_stats.entry(fid).or_default() += n;
+                    }
+                }
                 Err(e) => {
                     first_err.get_or_insert(e);
                 }
@@ -777,6 +848,9 @@ impl LevelsController {
                 )
             });
         }
+        // Only now: a split that worked discarded nothing if another failed.
+        db.vlog.update_discard_stats(&discard_stats);
+        log::debug!("Discard stats: {discard_stats:?}");
         new_tables.sort_by(|a, b| compare_keys(a.biggest(), b.biggest()));
         Ok(new_tables)
     }
@@ -789,10 +863,16 @@ impl LevelsController {
         mut it: Box<dyn KvIterator>,
         kr: &KeyRange,
         cd: &CompactDef,
-    ) -> Result<Vec<Arc<Table>>> {
+    ) -> Result<Subcompacted> {
         let opt = &db.opt;
-        // Deletes must stay while a lower level may hold older versions.
+        // Deletes must stay while a table outside the compaction may hold
+        // older versions. Data moves down, so look at the upper levels first.
+        let outside = self.overlapping_outside(cd);
         let has_overlap = self.check_overlap(&cd.all_tables(), cd.next_level + 1);
+        let is_outside = |key: &[u8]| {
+            let hash = bloom::hash(parse_key(key));
+            outside.iter().any(|t| t.may_have(parse_key(key), hash))
+        };
         // Versions above this may still be read by a transaction.
         let mut discard_ts = db.orc.discard_at_or_below();
         // A value log GC rewrite writes values back with their old versions;
@@ -905,9 +985,10 @@ impl LevelsController {
                         if is_expired || last_valid_version {
                             // Every older version goes.
                             skip_key = key.to_vec();
-                            if (!is_expired && last_valid_version) || has_overlap {
+                            if (!is_expired && last_valid_version) || has_overlap || is_outside(key)
+                            {
                                 // Keep this version (a delete marker must
-                                // shadow older versions in lower levels).
+                                // shadow older versions elsewhere).
                             } else {
                                 num_skips += 1;
                                 update_stats(&vs);
@@ -947,7 +1028,9 @@ impl LevelsController {
                 };
                 out.push(table);
             }
-            Ok(())
+            // Not the end of the data if an input table could not be read:
+            // the inputs must stay.
+            it.error().map_or(Ok(()), |u| Err(u.error))
         })();
         if let Err(e) = result {
             for t in &out {
@@ -955,9 +1038,10 @@ impl LevelsController {
             }
             return Err(e);
         }
-        db.vlog.update_discard_stats(&discard_stats);
-        log::debug!("Discard stats: {discard_stats:?}");
-        Ok(out)
+        Ok(Subcompacted {
+            tables: out,
+            discard_stats,
+        })
     }
 
     /// Runs a compaction picked by `do_compact` or built by the caller (Go's
@@ -1011,7 +1095,12 @@ impl LevelsController {
         metrics::add_level(metered, metrics::BYTES_COMPACTED, cd.next_level, written);
         // Readers go from L0 down, so add to the next level before removing
         // from this one.
-        self.levels[cd.next_level].replace_tables(&cd.bot, &new_tables);
+        let replaced = if cd.this_level == 0 && cd.next_level == 0 {
+            &cd.top // to take their place in the age order
+        } else {
+            &cd.bot
+        };
+        self.levels[cd.next_level].replace_tables(replaced, &new_tables);
         self.levels[cd.this_level].delete_tables(&cd.top);
         if cd.this_level == 0 && !cd.top.is_empty() {
             self.signal_l0_drained();
@@ -1095,9 +1184,16 @@ impl LevelsController {
                     // logs.
                     let mut cp = CompactionPriority::new(0, 1.74);
                     cp.drop_prefixes = prefixes.to_vec();
-                    if let Err(e) = self.do_compact(db, 174, cp) {
+                    let mut res = self.do_compact(db, 174, cp.clone());
+                    if res.is_err() {
+                        // The corrupt table is known now, and is not read again
+                        // if it only holds the prefixes.
+                        res = self.do_compact(db, 174, cp);
+                    }
+                    if let Err(e) = res {
+                        // Go returns no error here, though the keys stay.
                         log::warn!("While compacting level 0: {e}");
-                        return Ok(());
+                        return Err(e);
                     }
                 }
                 continue;

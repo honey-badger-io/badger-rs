@@ -469,4 +469,8 @@ impl KvIterator for UniIter {
     fn valid(&self) -> bool {
         self.iter.valid()
     }
+
+    fn error(&self) -> Option<crate::util::iterator::Unreadable> {
+        None
+    }
 }

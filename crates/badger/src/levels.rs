@@ -11,7 +11,8 @@
 //! left alone instead of deleted. Removed tables are marked
 //! [`Table::delete_on_drop`] instead of having their reference count dropped.
 //! An L0 → L0 compaction's output takes the place of its inputs in L0 (Go
-//! sorts L0 by smallest key after it, losing the age order).
+//! sorts L0 by smallest key after it, losing the age order). After a reopen it
+//! goes by its id, so nothing may rely on the age order for correctness.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
-use crate::compaction::{CompactStatus, KeyRange};
+use crate::compaction::{CompactDef, CompactStatus, KeyRange};
 use crate::db::DbInner;
 use crate::error::{Error, Result, ResultExt};
 use crate::iterator::IteratorOptions;
@@ -370,6 +371,23 @@ impl LevelsController {
         Ok(())
     }
 
+    /// The tables from L0 to the compaction's next level that overlap it but
+    /// are not part of it. They normally hold newer versions, but may hold
+    /// older ones: L0 to L0 compactions leave tables out, and after a reopen
+    /// their output counts as newer than those.
+    pub fn overlapping_outside(&self, cd: &CompactDef) -> Vec<Arc<Table>> {
+        let kr = KeyRange::of_tables(&cd.all_tables());
+        let is_input = |t: &Table| cd.top.iter().chain(&cd.bot).any(|c| c.id() == t.id());
+        // From L0 down, like the data: a table that moves is seen at least once.
+        self.levels[..=cd.next_level.max(cd.this_level)]
+            .iter()
+            .flat_map(|l| l.read().tables.clone())
+            .filter(|t| {
+                !is_input(t) && kr.overlaps_with(&KeyRange::of_tables(std::slice::from_ref(t)))
+            })
+            .collect()
+    }
+
     /// Whether any level from `lev` on holds a table overlapping `tables`
     /// (Go's `checkOverlap`).
     pub fn check_overlap(&self, tables: &[Arc<Table>], lev: usize) -> bool {
@@ -611,8 +629,10 @@ impl LevelHandler {
             metrics::add_level(metered, metrics::LSM_GETS, self.level, 1);
             let mut it = t.iter(false, true);
             it.seek(key);
-            if let Some(e) = it.error() {
-                return Err(Error::corruption(format!("{}: {e}", t.filename())));
+            if let Some(u) = it.error()
+                && !u.is_past_prefix(parse_key(key), true, false)
+            {
+                return Err(u.error);
             }
             if !it.valid() || !same_key(key, it.key()) {
                 continue;

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::Table;
 use super::block::{BlockIterator, IterError};
 use crate::error::Error;
-use crate::util::iterator::KvIterator;
+use crate::util::iterator::{KvIterator, Unreadable};
 use crate::util::keys::compare_keys;
 use crate::util::value::ValueStruct;
 
@@ -19,6 +19,8 @@ pub struct TableIterator {
     err: Option<IterError>,
     reversed: bool,
     use_cache: bool,
+    /// Check every block's checksum, whatever the table's checksum mode.
+    verify: bool,
 }
 
 impl TableIterator {
@@ -31,18 +33,37 @@ impl TableIterator {
             err: Some(IterError::Eof),
             reversed,
             use_cache,
+            verify: false,
         }
+    }
+
+    pub(super) fn verified(mut self) -> Self {
+        self.verify = true;
+        self
     }
 
     pub fn table(&self) -> &Arc<Table> {
         &self.table
     }
 
-    /// The error that stopped iteration, if it was not simply reaching the end.
-    pub fn error(&self) -> Option<&Error> {
-        match &self.err {
-            Some(IterError::Err(e)) => Some(e),
-            _ => None,
+    /// Marks the table as corrupt if an error stopped the iterator.
+    fn note_error(&self) {
+        if let Some(IterError::Err(e)) = &self.err {
+            self.table.mark_corrupt(e);
+        }
+    }
+
+    /// Where the block that could not be read starts (ends, if reversed), by
+    /// the index: its first key, or the first key of the block after it.
+    fn unread_from(&self) -> Vec<u8> {
+        if self.bpos < 0 {
+            return Vec::new();
+        }
+        let idx = self.bpos as usize + self.reversed as usize;
+        if idx < self.table.num_blocks() {
+            self.table.block_key(idx).unwrap_or_default()
+        } else {
+            self.table.biggest().to_vec()
         }
     }
 
@@ -52,7 +73,12 @@ impl TableIterator {
 
     /// Loads block `idx` into the block iterator. Returns false on error.
     fn load_block(&mut self, idx: isize) -> bool {
-        match self.table.block(idx as usize, self.use_cache) {
+        let block = if self.verify {
+            self.table.verified_block(idx as usize)
+        } else {
+            self.table.block(idx as usize, self.use_cache)
+        };
+        match block {
             Ok(block) => {
                 self.bi.set_block(block);
                 true
@@ -88,17 +114,24 @@ impl TableIterator {
         }
     }
 
-    /// Moves to the first entry with key >= `key`.
-    pub(crate) fn seek_forward(&mut self, key: &[u8]) {
+    /// [`Table::search_blocks`], or `None` with `err` set.
+    fn search_blocks(&mut self, key: &[u8]) -> Option<isize> {
         self.err = None;
-        self.bpos = 0;
-        // The first block whose first key is > key; the target is in the block before it.
-        let idx = match self.table.search_blocks(key) {
-            Ok(idx) => idx as isize,
+        self.bpos = -1;
+        match self.table.search_blocks(key) {
+            Ok(idx) => Some(idx as isize),
             Err(e) => {
                 self.err = Some(e.into());
-                return;
+                None
             }
+        }
+    }
+
+    /// Moves to the first entry with key >= `key`.
+    pub(crate) fn seek_forward(&mut self, key: &[u8]) {
+        // The first block whose first key is > key; the target is in the block before it.
+        let Some(idx) = self.search_blocks(key) else {
+            return;
         };
         if idx == 0 {
             self.seek_helper(0, key);
@@ -113,12 +146,25 @@ impl TableIterator {
 
     /// Moves to the last entry with key <= `key`.
     pub(crate) fn seek_for_prev(&mut self, key: &[u8]) {
-        self.seek_forward(key);
-        if matches!(self.err, Some(IterError::Err(_))) {
-            return; // moving on would hide it
+        // The last block whose first key is <= key has the entry. Unlike Go,
+        // this does not look at the block after it, which may be corrupt.
+        let Some(idx) = self.search_blocks(key) else {
+            return;
+        };
+        if idx == 0 {
+            self.bi.block = None;
+            self.err = Some(IterError::Eof);
+            return;
         }
-        if self.bi.key != key {
-            self.prev();
+        self.seek_helper(idx - 1, key);
+        match self.err {
+            Some(IterError::Err(_)) => {} // moving on would hide it
+            Some(IterError::Eof) => {
+                self.bi.seek_to_last();
+                self.err = self.bi.err.clone();
+            }
+            None if self.bi.key != key => self.prev(),
+            None => {}
         }
     }
 
@@ -191,6 +237,7 @@ impl KvIterator for TableIterator {
         } else {
             self.next_forward()
         }
+        self.note_error();
     }
 
     fn rewind(&mut self) {
@@ -199,6 +246,7 @@ impl KvIterator for TableIterator {
         } else {
             self.seek_to_first()
         }
+        self.note_error();
     }
 
     fn seek(&mut self, key: &[u8]) {
@@ -207,6 +255,7 @@ impl KvIterator for TableIterator {
         } else {
             self.seek_forward(key)
         }
+        self.note_error();
     }
 
     fn key(&self) -> &[u8] {
@@ -220,6 +269,16 @@ impl KvIterator for TableIterator {
     fn valid(&self) -> bool {
         self.err.is_none()
     }
+
+    fn error(&self) -> Option<Unreadable> {
+        match &self.err {
+            Some(IterError::Err(e)) => Some(Unreadable {
+                error: Error::corruption(format!("table {}: {e}", self.table.filename())),
+                from: self.unread_from(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Iterates over tables with non-overlapping key ranges, in order, opening
@@ -232,6 +291,8 @@ pub struct ConcatIterator {
     cur: Option<usize>,
     reversed: bool,
     use_cache: bool,
+    /// Use [`Table::compaction_iter`].
+    compaction: bool,
 }
 
 impl ConcatIterator {
@@ -243,6 +304,15 @@ impl ConcatIterator {
             cur: None,
             reversed,
             use_cache,
+            compaction: false,
+        }
+    }
+
+    /// Goes forward over the tables' [`Table::compaction_iter`]s.
+    pub(crate) fn for_compaction(tables: Vec<Arc<Table>>) -> Self {
+        ConcatIterator {
+            compaction: true,
+            ..Self::new(tables, false, false)
         }
     }
 
@@ -253,7 +323,12 @@ impl ConcatIterator {
         }
         let idx = idx as usize;
         if self.iters[idx].is_none() {
-            self.iters[idx] = Some(self.tables[idx].iter(self.reversed, self.use_cache));
+            let t = &self.tables[idx];
+            self.iters[idx] = Some(if self.compaction {
+                t.compaction_iter()
+            } else {
+                t.iter(self.reversed, self.use_cache)
+            });
         }
         self.cur = Some(idx);
     }
@@ -285,6 +360,10 @@ impl KvIterator for ConcatIterator {
 
     fn valid(&self) -> bool {
         self.cur().is_some_and(|it| it.valid())
+    }
+
+    fn error(&self) -> Option<Unreadable> {
+        self.cur().and_then(|it| it.error())
     }
 
     fn key(&self) -> &[u8] {
@@ -324,7 +403,7 @@ impl KvIterator for ConcatIterator {
     fn next(&mut self) {
         let Some(it) = self.cur_mut() else { return };
         it.next();
-        if it.valid() {
+        if it.valid() || it.error().is_some() {
             return;
         }
         // Move on to the next table, skipping empty ones.
@@ -333,7 +412,7 @@ impl KvIterator for ConcatIterator {
             self.set_idx(if self.reversed { i - 1 } else { i + 1 });
             let Some(it) = self.cur_mut() else { return };
             it.rewind();
-            if it.valid() {
+            if it.valid() || it.error().is_some() {
                 return;
             }
         }

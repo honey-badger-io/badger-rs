@@ -446,6 +446,22 @@ Bugs found, all fixed with a regression test (Go has the first three):
   now. A decompressed block is limited to 256 MiB.
 - A reverse seek that hit a corrupt block carried on in the block the iterator
   was in before (found next to a fuzzing crash).
+- **Compaction deleted readable data next to a corrupt block** (review, after
+  Phase 8): iterators could not report an error, so a bad block passed for the
+  end of its table, and the table was then deleted. `KvIterator::error` now
+  reports it, with the key where the unread part starts. The compaction fails,
+  keeps its tables, and later ones pass over the corrupt table. Unlike Go,
+  compaction also verifies every block's checksum, whatever
+  `checksum_verification_mode` says. A merge fails where the unread part
+  starts; streams, backups, merge operators and `drop_prefix` return the
+  error, and users check `Iterator::error`.
+- **Deleted keys came back** (review; Go has it too): L0 to L0 compactions
+  leave tables out, and L0 is in id order after a reopen, so a delete can go
+  down before older versions of its key. Compaction only looked at lower
+  levels before dropping it. It now keeps a delete if a table outside the
+  compaction, from L0 down, may hold the key (key range and bloom filter).
+- `drop_prefix` flushes the whole memtable first. Go leaves the prefix out, so
+  if the drop then fails, older versions are visible again.
 
 Deviations:
 - `vlog_percentile` other than 0 is refused with `InvalidOptions`.
@@ -460,10 +476,9 @@ Still open:
 - Running the benchmarks for both sides on an idle machine and writing the
   results to `crates/badger/benches/README.md` (so far only smoke-tested),
   then a profiling pass if time allows.
-- Compaction loses readable data when a table has a corrupt block (found in
-  review, also before Phase 8): `KvIterator` cannot report an error, so the
-  merge takes the bad block for the end of the table and the table is deleted.
-  Scans end early without an error for the same reason.
+- A table whose index fails its checksum is left out when the DB is opened,
+  with only a log message (as in Go). Its keys are missing, and older versions
+  or deleted keys can show.
 - To decide: Go's `GetSequence`, `StreamDB`, `DB.Size`, the cache metrics and
   `PrintHistogram` are not ported. Port them or list them as out of scope.
 

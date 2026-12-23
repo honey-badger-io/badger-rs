@@ -298,6 +298,9 @@ impl<'db> Stream<'db> {
                 .with_context(|| format!("{} While reading key: {}", self.log_prefix, hex(&key)))?;
             add(&mut batch, list)?;
         }
+        if let Some(e) = it.error() {
+            return Err(e).context(format!("{} While iterating", self.log_prefix));
+        }
         if let Some(finish) = &self.finish_thread {
             add(&mut batch, finish(thread_id)?)?;
         }

@@ -305,7 +305,17 @@ impl DB {
                 }
                 it.next();
             }
-            Ok(())
+            match it.error() {
+                // Otherwise there would be no way to get at the data.
+                Some(e) if self.inner.opt.read_only => {
+                    log::error!("Some banned namespaces may be visible: {e}");
+                    Ok(())
+                }
+                Some(e) => {
+                    Err(e).context("cannot tell which are banned (a read-only open can go on)")
+                }
+                None => Ok(()),
+            }
         })?;
         *self.inner.banned_namespaces.write().unwrap() = banned;
         Ok(())
@@ -490,7 +500,13 @@ impl DB {
             for r in results {
                 match r {
                     Ok(true) => success += 1,
-                    Ok(false) => last_err = Some(fill_tables_error()),
+                    Ok(false) => {
+                        last_err = Some(
+                            db.lc
+                                .corrupt_table_error()
+                                .unwrap_or_else(fill_tables_error),
+                        );
+                    }
                     Err(e) => {
                         log::warn!("While running doCompact with {cp:?}. Error: {e}");
                         last_err = Some(e);
@@ -594,6 +610,10 @@ impl DB {
     /// Deletes every key starting with one of `prefixes` (Go's
     /// `DropPrefix`). Writes and compactions pause meanwhile.
     ///
+    /// It fails if it has to read a corrupt table, one that also holds other
+    /// keys. Some of the keys may be gone then, but the others keep their
+    /// newest version.
+    ///
     /// # Panics
     /// In read-only mode.
     pub fn drop_prefix(&self, prefixes: &[&[u8]]) -> Result<()> {
@@ -609,12 +629,13 @@ impl DB {
         }
         let db = &*self.inner;
         {
-            // Flush the memtable without the prefixes (the flush queue is
-            // empty and writes are blocked).
+            // Flush the memtable (the flush queue is empty and writes are
+            // blocked). Go leaves out the prefixes here. But if a level then
+            // fails, older versions of the keys, even deleted ones, are back.
             let mut mem = db.mem.lock().unwrap();
             if let Some(mt) = mem.mt.take() {
                 if !mt.skiplist().is_empty()
-                    && let Err(e) = write::handle_memtable_flush(db, &mt, &filtered)
+                    && let Err(e) = write::handle_memtable_flush(db, &mt)
                 {
                     log::error!("While trying to flush memtable: {e}");
                     mem.mt = Some(mt);
@@ -637,7 +658,7 @@ impl DB {
         Ok(())
     }
 
-    /// The prefixes that have at least one key.
+    /// The prefixes that have at least one key, or may have in a corrupt table.
     fn filter_prefixes_to_drop(&self, prefixes: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
         let mut filtered = Vec::new();
         for &prefix in prefixes {
@@ -648,7 +669,7 @@ impl DB {
                     ..Default::default()
                 });
                 it.rewind();
-                Ok(it.valid_for_prefix(prefix))
+                Ok(it.valid_for_prefix(prefix) || it.error().is_some())
             })?;
             if found {
                 filtered.push(prefix.to_vec());
