@@ -449,10 +449,16 @@ Bugs found, all fixed with a regression test (Go has the first three):
 - **Compaction deleted readable data next to a corrupt block** (review, after
   Phase 8): iterators could not report an error, so a bad block passed for the
   end of its table, and the table was then deleted. `KvIterator::error` now
-  reports it. The compaction fails, keeps its tables, and later ones pass over
-  the corrupt table. Unlike Go, compaction also verifies every block's
-  checksum, whatever `checksum_verification_mode` says. Merges stop at an error, and streams, backups, merge
-  operators and `drop_prefix` return it; users check `Iterator::error`.
+  reports it, with the key where the unread part starts. The compaction fails,
+  keeps its tables, and later ones pass over the corrupt table. Unlike Go,
+  compaction also verifies every block's checksum, whatever
+  `checksum_verification_mode` says. A merge fails where the unread part
+  starts; streams, backups, merge operators and `drop_prefix` return the
+  error, and users check `Iterator::error`.
+- L0 compactions keep deletes while any other L0 table overlaps them. Go only
+  looks at lower levels, but L0 to L0 compactions can leave out older tables.
+- `drop_prefix` flushes the whole memtable first. Go leaves the prefix out, so
+  if the drop then fails, older versions are visible again.
 
 Deviations:
 - `vlog_percentile` other than 0 is refused with `InvalidOptions`.

@@ -466,7 +466,7 @@ impl KvIterator for PendingWritesIterator {
         self.next_idx < self.entries.len()
     }
 
-    fn error(&self) -> Option<Error> {
+    fn error(&self) -> Option<crate::util::iterator::Unreadable> {
         None
     }
 }

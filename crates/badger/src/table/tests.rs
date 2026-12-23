@@ -742,7 +742,7 @@ impl KvIterator for SimpleIterator {
             ..Default::default()
         }
     }
-    fn error(&self) -> Option<crate::error::Error> {
+    fn error(&self) -> Option<crate::util::iterator::Unreadable> {
         None
     }
     fn valid(&self) -> bool {

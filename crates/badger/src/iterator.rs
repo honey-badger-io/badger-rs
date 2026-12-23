@@ -17,9 +17,9 @@
 //! - If value log GC moved an item's value and deleted the file before the
 //!   value is read, [`Item::value`] looks up where it went (Go logs an error
 //!   and returns an empty value).
-//! - A corrupt table ends the iteration, and [`Iterator::error`] tells. Go
-//!   carries on without the rest of that table, which hides keys and can show
-//!   old or deleted versions.
+//! - The iteration ends where a corrupt table cannot be read any further,
+//!   and [`Iterator::error`] tells. Go carries on without the rest of that
+//!   table, which hides keys and can show old or deleted versions.
 //! - `Close` is `Drop`, and the borrow checker replaces Go's "unclosed
 //!   iterator" panic in `Txn.Discard`.
 
@@ -423,12 +423,17 @@ impl<'t> Iterator<'t> {
 
     /// The error that ended the iteration, if it did not simply reach the
     /// end. Check it once [`valid`](Iterator::valid) returns false: after an
-    /// error (say, a corrupt table) there may be items that were not seen.
+    /// error (say, a corrupt table) there may be items that were not seen. An
+    /// error past the end of the prefix does not count.
     pub fn error(&self) -> Option<Error> {
         if !self.data.is_empty() {
             return None;
         }
-        self.iitr.as_ref().and_then(|i| i.error())
+        let u = self.iitr.as_ref()?.error()?;
+        let opt = &self.opt;
+        let done = !opt.prefix.is_empty()
+            && u.is_past_prefix(&opt.prefix, self.prefix_is_key, opt.reverse);
+        (!done).then_some(u.error)
     }
 
     /// Whether the iterator points at an item (within the prefix, if any).
@@ -537,7 +542,10 @@ impl<'t> Iterator<'t> {
             }
             let item = Item::new(db, parse_key(key).to_vec(), parse_ts(key), vs);
             mi.next();
-            if self.opt.reverse && mi.error().is_some() {
+            if self.opt.reverse
+                && let Some(u) = mi.error()
+                && !u.is_past_prefix(&item.key, true, true)
+            {
                 // The key's newer versions may be in what cannot be read.
                 return false;
             }

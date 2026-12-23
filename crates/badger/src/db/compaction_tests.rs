@@ -1290,3 +1290,341 @@ fn compaction_verifies_checksums() {
         db.close().unwrap();
     }
 }
+
+/// Writes `puts` and `deletes` as one L0 table and closes the DB.
+fn write_l0(opt: Options, puts: &[(&str, &str)], deletes: &[&str]) {
+    let db = DB::open(opt).unwrap();
+    db.update(|txn| {
+        for (k, v) in puts {
+            txn.set(*k, *v)?;
+        }
+        for k in deletes {
+            txn.delete(*k)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+}
+
+/// Makes every table look old enough to be merged within L0.
+fn age_tables(dir: &std::path::Path) {
+    for f in sst_files(dir) {
+        let f = std::fs::File::options().write(true).open(f).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+}
+
+/// The first five bytes of a value, `None` if the key is not found.
+fn get5(db: &DB, k: &str) -> Option<String> {
+    db.view(|txn| match txn.get(k.as_bytes()) {
+        Ok(item) => Ok(Some(item.value(|v| {
+            String::from_utf8_lossy(&v[..v.len().min(5)]).into_owned()
+        })?)),
+        Err(Error::KeyNotFound) => Ok(None),
+        Err(e) => Err(e),
+    })
+    .unwrap()
+}
+
+/// Merging L0 tables around a corrupt one keeps the deletes that hide keys
+/// in it.
+#[test]
+fn l0_compaction_around_a_corrupt_table_keeps_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_l0_table(dir.path(), "old00");
+    let opt = corrupt_opts(dir.path());
+    write_l0(opt.clone(), &[], &["key0010"]);
+    for k in ["a", "b", "c", "d"] {
+        write_l0(opt.clone(), &[(k, "x")], &[]);
+    }
+    corrupt_middle(&sst_files(dir.path())[0]);
+    age_tables(dir.path());
+
+    let db = DB::open(opt).unwrap();
+    let compact = || lc(&db).do_compact(&db.inner, 0, CompactionPriority::new(0, 1.0));
+    assert_eq!(get5(&db, "key0010"), None);
+    assert!(compact().is_err());
+    assert!(compact().unwrap());
+    assert_eq!(tables(&db, 0).len(), 2);
+    assert_eq!(get5(&db, "key0010"), None, "a deleted key is back");
+    assert_eq!(get5(&db, "key0011").as_deref(), Some("old00"));
+    db.close().unwrap();
+}
+
+/// The same for a delete that is below L0 already.
+#[test]
+fn compaction_below_a_corrupt_l0_table_keeps_deletes() {
+    run_managed(opts, |db| {
+        create_and_open(db, &[("k", "old", 1, 0)], 0);
+        create_and_open(db, &[("k", "", 5, D)], 5);
+        create_and_open(db, &[("k", "older", 0, 0)], 6);
+        db.set_discard_ts(10);
+        tables(db, 0)[0].mark_corrupt(&Error::Eof);
+        let p = CompactionPriority::new(5, 1.0);
+        assert!(lc(db).do_compact(&db.inner, -1, p).unwrap());
+        assert_eq!(tables(db, 5).len(), 0);
+        let got = db.view(|txn| txn.get(b"k").map(|_| ()));
+        assert!(matches!(got, Err(Error::KeyNotFound)), "{got:?}");
+    });
+}
+
+/// Wherever the corrupt table is, L0 shrinks: the tables older than it go
+/// down, the newer ones are merged.
+#[test]
+fn l0_compacts_on_both_sides_of_a_corrupt_table() {
+    for at in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            write_l0_table(dir.path(), &format!("val{i}"));
+        }
+        let corrupt = sst_files(dir.path())[at].clone();
+        corrupt_middle(&corrupt);
+        age_tables(dir.path());
+        let db = DB::open(corrupt_opts(dir.path())).unwrap();
+        let before = readable(&db);
+        for _ in 0..5 {
+            let p = CompactionPriority::new(0, 1.0);
+            let _ = lc(&db).do_compact(&db.inner, 0, p);
+        }
+        assert_eq!(tables(&db, 0).len(), 2, "corrupt table at {at}");
+        assert!(corrupt.exists());
+        assert_eq!(readable(&db), before);
+        assert_eq!(get5(&db, "key0001").as_deref(), Some("val9-"));
+        db.close().unwrap();
+    }
+}
+
+/// Last-level compactions pass over corrupt tables, as the one to rewrite
+/// and as its neighbours.
+#[test]
+fn max_level_compaction_passes_over_corrupt_tables() {
+    run_managed(opts, |db| {
+        let mut corrupt = Vec::new();
+        for prefix in 1..5 {
+            let t = stale_table(db, prefix);
+            if prefix % 2 == 1 {
+                t.mark_corrupt(&Error::Eof);
+                corrupt.push(t.id());
+            }
+            add_to_level(db, t, 6);
+        }
+        db.set_discard_ts(1 << 30);
+        let compact = || {
+            let mut t = lc(db).level_targets(&db.inner.opt);
+            t.file_sz[6] = 1 << 30;
+            let mut p = CompactionPriority::new(6, 0.0);
+            p.t = Some(t);
+            lc(db).do_compact(&db.inner, -1, p).unwrap()
+        };
+        assert!(compact());
+        assert!(compact());
+        assert!(!compact());
+        let left: Vec<u64> = tables(db, 6).iter().map(|t| t.id()).collect();
+        assert!(corrupt.iter().all(|id| left.contains(id)), "{left:?}");
+    });
+}
+
+/// A `drop_prefix` that fails does not bring back older versions. It does
+/// not need to read a table that only holds the prefix.
+#[test]
+fn drop_prefix_with_a_corrupt_table() {
+    let dir = tempfile::tempdir().unwrap();
+    write_l0_table(dir.path(), "old00");
+    corrupt_middle(&sst_files(dir.path())[0]);
+    let db = DB::open(corrupt_opts(dir.path())).unwrap();
+    db.update(|txn| {
+        txn.set("key0010", "new00")?;
+        txn.delete("key0011")
+    })
+    .unwrap();
+    assert!(db.drop_prefix(&[b"key001"]).is_err());
+    assert_eq!(get5(&db, "key0010").as_deref(), Some("new00"));
+    assert_eq!(get5(&db, "key0011"), None);
+
+    // Whether there is such a key cannot be told.
+    let bad = (0..1000)
+        .map(|i| format!("key{i:04}"))
+        .find(|k| db.view(|txn| txn.get(k.as_bytes()).map(|_| ())).is_err() && k != "key0011")
+        .unwrap();
+    assert!(db.drop_prefix(&[bad.as_bytes()]).is_err());
+    assert!(contains_prefix(&tables(&db, 0)[0], bad.as_bytes()));
+    assert!(!contains_prefix(&tables(&db, 0)[0], b"key0010x"));
+
+    db.update(|txn| txn.set("other", "x")).unwrap();
+    db.drop_prefix(&[b"key"]).unwrap();
+    assert_eq!(get5(&db, "other").as_deref(), Some("x"));
+    db.view(|txn| {
+        let mut it = txn.iter(IteratorOptions::default());
+        it.rewind();
+        assert_eq!(it.item().key(), b"other");
+        it.next();
+        assert!(!it.valid() && it.error().is_none());
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+}
+
+/// Zeroes the trailer of the uncompressed block with the 900-byte value
+/// `v`, up to the next block, which starts with the key `next`.
+fn corrupt_block(path: &std::path::Path, v: u8, next: &[u8]) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let find = |from: usize, what: &[u8]| {
+        from + bytes[from..]
+            .windows(what.len())
+            .position(|w| w == what)
+            .unwrap()
+    };
+    let start = find(0, &[v; 900]) + 900;
+    let end = find(start, next) - 4; // the entry header
+    assert!((10..40).contains(&(end - start)), "{start} {end}");
+    bytes[start..end].fill(0);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Options that put every 900-byte value in a block of its own.
+fn block_per_key_opts(dir: &std::path::Path) -> Options {
+    corrupt_opts(dir)
+        .with_compression(CompressionType::None)
+        .with_block_size(1024)
+        .with_num_versions_to_keep(10)
+        // No bloom filters: reads look at the blocks.
+        .with_bloom_false_positive(0.0)
+}
+
+/// What was read completely is not an error because the block after it is
+/// corrupt.
+#[test]
+fn no_error_past_what_was_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = block_per_key_opts(dir.path());
+    write_l0(opt.clone(), &[("k2", "first")], &[]);
+    let values: Vec<String> = ["a", "b", "c", "d", "e"].map(|v| v.repeat(900)).into();
+    let keys = ["k1", "k2", "k3", "k4", "k5"];
+    let puts: Vec<(&str, &str)> = keys
+        .into_iter()
+        .zip(values.iter().map(|v| v.as_str()))
+        .collect();
+    write_l0(opt.clone(), &puts, &[]);
+    corrupt_block(&sst_files(dir.path())[1], b'c', b"k4"); // k3's
+
+    let db = DB::open(opt).unwrap();
+    db.view(|txn| {
+        // Both tables' versions, though the newer table fails right after.
+        let mut it = txn.key_iter(b"k2", IteratorOptions::default());
+        let mut n = 0;
+        it.rewind();
+        while it.valid() {
+            n += 1;
+            it.next();
+        }
+        assert!(n == 2 && it.error().is_none(), "{n} {:?}", it.error());
+
+        for (key, bad) in [("k2", false), ("k3", true), ("k4", false)] {
+            let mut it = txn.key_iter(key.as_bytes(), IteratorOptions::default());
+            it.rewind();
+            while it.valid() {
+                it.next();
+            }
+            assert_eq!(it.error().is_some(), bad, "{key}");
+        }
+        // Before, at and after the corrupt block.
+        let reverse = IteratorOptions {
+            reverse: true,
+            ..Default::default()
+        };
+        for (seek, want) in [("k0", None), ("k25", Some("k2")), ("k55", Some("k5"))] {
+            let mut it = txn.iter(reverse.clone());
+            it.seek(seek.as_bytes());
+            let got = it.valid().then(|| it.item().key().to_vec());
+            assert_eq!(got.as_deref(), want.map(str::as_bytes), "{seek}");
+            assert!(it.error().is_none(), "{seek}");
+        }
+        // The corrupt block may end with a newer version of k4.
+        for seek in ["k35", "k45"] {
+            let mut it = txn.iter(reverse.clone());
+            it.seek(seek.as_bytes());
+            assert!(!it.valid() && it.error().is_some(), "{seek}");
+        }
+
+        assert!(matches!(txn.get(b"k25"), Err(Error::KeyNotFound)));
+        assert!(!matches!(txn.get(b"k3"), Ok(_) | Err(Error::KeyNotFound)));
+        Ok(())
+    })
+    .unwrap();
+
+    let merge = |key: &str| {
+        let f = |old: &[u8], new: &[u8]| [old, new].concat();
+        let m = db.get_merge_operator(key, f, Duration::from_secs(100));
+        let res = m.get();
+        m.stop();
+        res
+    };
+    assert_eq!(merge("k2").unwrap().len(), 905);
+    let err = merge("k3").unwrap_err();
+    assert!(err.to_string().contains(".sst"), "{err}");
+    db.close().unwrap();
+}
+
+/// Going backwards, a key's versions come oldest first. If the newest cannot
+/// be read, the older ones are not the key's value.
+#[test]
+fn reverse_iteration_needs_the_newest_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = block_per_key_opts(dir.path());
+    let db = DB::open(opt.clone()).unwrap();
+    for v in ["1", "2", "3"] {
+        db.update(|txn| txn.set("kk", v.repeat(900))).unwrap();
+    }
+    db.update(|txn| txn.set("kz", "z".repeat(900))).unwrap();
+    db.close().unwrap();
+    corrupt_block(&sst_files(dir.path())[0], b'3', b"kk");
+
+    let db = DB::open(opt).unwrap();
+    db.view(|txn| {
+        let mut it = txn.iter(IteratorOptions {
+            reverse: true,
+            ..Default::default()
+        });
+        it.rewind();
+        assert_eq!(it.item().key(), b"kz");
+        it.next();
+        assert!(!it.valid(), "an old version of {:?}", it.item().key());
+        assert!(it.error().is_some());
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+}
+
+/// If the banned namespaces cannot be read, only a read-only open goes on.
+#[test]
+fn open_with_unreadable_banned_namespaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = corrupt_opts(dir.path()).with_namespace_offset(Some(0));
+    let db = DB::open(opt.clone()).unwrap();
+    let mut wb = db.new_write_batch();
+    // Around "!badger!".
+    for ns in [0x20u64 << 56, 0x22 << 56] {
+        for i in 0..1000u32 {
+            let key = [&ns.to_be_bytes()[..], &i.to_be_bytes()].concat();
+            wb.set(key, format!("{i:0>60}")).unwrap();
+        }
+    }
+    wb.flush().unwrap();
+    db.close().unwrap();
+    let path = &sst_files(dir.path())[0];
+    let mut bytes = std::fs::read(path).unwrap();
+    let n = bytes.len();
+    bytes[n * 3 / 10..n * 6 / 10].fill(0);
+    std::fs::write(path, bytes).unwrap();
+
+    let err = DB::open(opt.clone()).map(|_| ()).unwrap_err();
+    assert!(err.to_string().contains("read-only"), "{err}");
+    let db = DB::open(opt.with_read_only(true)).unwrap();
+    let key = [&(0x20u64 << 56).to_be_bytes()[..], &7u32.to_be_bytes()].concat();
+    db.view(|txn| txn.get(&key).map(|_| ())).unwrap();
+    db.close().unwrap();
+}

@@ -289,7 +289,7 @@ impl CompactDef {
         self.top.iter().chain(&self.bot).any(|t| t.is_corrupt())
     }
 
-    fn all_tables(&self) -> Vec<Arc<Table>> {
+    pub(crate) fn all_tables(&self) -> Vec<Arc<Table>> {
         self.top.iter().chain(&self.bot).cloned().collect()
     }
 }
@@ -308,8 +308,11 @@ pub(crate) fn contains_prefix(t: &Arc<Table>, prefix: &[u8]) -> bool {
         // The range covers the prefix, but a key with it may not exist.
         let mut it = t.iter(false, true);
         it.seek(&key_with_ts(prefix, u64::MAX));
-        // If it cannot be read, it may.
-        return it.error().is_some() || (it.valid() && has_prefix(it.key(), prefix));
+        if let Some(u) = it.error() {
+            // It may be in what cannot be read.
+            return !u.is_past_prefix(prefix, false, false);
+        }
+        return it.valid() && has_prefix(it.key(), prefix);
     }
     false
 }
@@ -501,6 +504,10 @@ impl LevelsController {
             let mut kr = KeyRange::default();
             let mut out = Vec::new();
             for t in top {
+                // The tables older than a corrupt one can go down without it.
+                if t.is_corrupt() {
+                    break;
+                }
                 let dkr = KeyRange::of_tables(std::slice::from_ref(t));
                 if !kr.overlaps_with(&dkr) {
                     break;
@@ -510,6 +517,9 @@ impl LevelsController {
             }
             out
         };
+        if out.is_empty() {
+            return false;
+        }
         cd.this_range = KeyRange::of_tables(&out);
         cd.top = out;
         let next = guards.next();
@@ -544,12 +554,20 @@ impl LevelsController {
         let mut out = Vec::new();
         for t in &l0.tables {
             let too_big = t.size() >= 2 * cd.t.file_sz[0];
-            let busy = cs.tables.contains(&t.id()) || t.is_corrupt();
+            let busy = cs.tables.contains(&t.id());
             // Tables just flushed are the newest: stop there.
             let recent = now
                 .duration_since(t.created_at())
                 .is_ok_and(|age| age < Duration::from_secs(10));
             if recent {
+                break;
+            }
+            if t.is_corrupt() {
+                // It will never go, so the run may as well be after it.
+                if out.len() < 4 {
+                    out.clear();
+                    continue;
+                }
                 break;
             }
             if too_big || busy {
@@ -735,26 +753,30 @@ impl LevelsController {
     ) -> Result<Vec<Arc<Table>>> {
         let n = cd.top.len() + cd.bot.len();
         let _compacting = metrics::CompactingTables::new(db.opt.metrics_enabled, n);
-        // Bottom tables made only of dropped prefixes can go without reading.
-        let valid: Vec<Arc<Table>> = cd
-            .bot
-            .iter()
-            .filter(|t| {
-                !cd.drop_prefixes
-                    .iter()
-                    .any(|p| has_prefix(t.smallest(), p) && has_prefix(t.biggest(), p))
-            })
-            .cloned()
-            .collect();
+        // Tables made only of dropped prefixes can go without reading (and so
+        // even if they are corrupt).
+        let not_dropped = |tables: &[Arc<Table>]| -> Vec<Arc<Table>> {
+            tables
+                .iter()
+                .filter(|t| {
+                    !cd.drop_prefixes
+                        .iter()
+                        .any(|p| has_prefix(t.smallest(), p) && has_prefix(t.biggest(), p))
+                })
+                .cloned()
+                .collect()
+        };
+        let top = not_dropped(&cd.top);
+        let valid = not_dropped(&cd.bot);
         let new_iterator = || -> Option<Box<dyn KvIterator>> {
             let mut iters: Vec<Box<dyn KvIterator>> = Vec::new();
             if lev == 0 {
                 // Newest first: the merge prefers earlier iterators.
-                for t in cd.top.iter().rev() {
+                for t in top.iter().rev() {
                     iters.push(Box::new(t.compaction_iter()));
                 }
-            } else if let Some(t) = cd.top.first() {
-                assert_eq!(cd.top.len(), 1);
+            } else if let Some(t) = top.first() {
+                assert_eq!(top.len(), 1);
                 iters.push(Box::new(t.compaction_iter()));
             }
             if !valid.is_empty() {
@@ -835,7 +857,8 @@ impl LevelsController {
     ) -> Result<Subcompacted> {
         let opt = &db.opt;
         // Deletes must stay while a lower level may hold older versions.
-        let has_overlap = self.check_overlap(&cd.all_tables(), cd.next_level + 1);
+        let has_overlap =
+            self.check_overlap(&cd.all_tables(), cd.next_level + 1) || self.l0_overlaps_outside(cd);
         // Versions above this may still be read by a transaction.
         let mut discard_ts = db.orc.discard_at_or_below();
         // A value log GC rewrite writes values back with their old versions;
@@ -992,7 +1015,7 @@ impl LevelsController {
             }
             // Not the end of the data if an input table could not be read:
             // the inputs must stay.
-            it.error().map_or(Ok(()), Err)
+            it.error().map_or(Ok(()), |u| Err(u.error))
         })();
         if let Err(e) = result {
             for t in &out {

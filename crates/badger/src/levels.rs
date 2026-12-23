@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
-use crate::compaction::{CompactStatus, KeyRange};
+use crate::compaction::{CompactDef, CompactStatus, KeyRange};
 use crate::db::DbInner;
 use crate::error::{Error, Result, ResultExt};
 use crate::iterator::IteratorOptions;
@@ -370,6 +370,20 @@ impl LevelsController {
         Ok(())
     }
 
+    /// Whether L0 may hold older versions of the keys in the compaction `cd`,
+    /// in tables that are not part of it. From L0, that is any other table:
+    /// L0 to L0 compactions leave out corrupt, big or busy ones. From below,
+    /// L0 should only hold newer versions, but a corrupt table stays behind.
+    /// (Go does not look, and may drop a delete that hides an older version.)
+    pub fn l0_overlaps_outside(&self, cd: &CompactDef) -> bool {
+        let kr = KeyRange::of_tables(&cd.all_tables());
+        self.levels[0].read().tables.iter().any(|t| {
+            (cd.this_level == 0 || t.is_corrupt())
+                && !cd.top.iter().chain(&cd.bot).any(|c| c.id() == t.id())
+                && kr.overlaps_with(&KeyRange::of_tables(std::slice::from_ref(t)))
+        })
+    }
+
     /// Whether any level from `lev` on holds a table overlapping `tables`
     /// (Go's `checkOverlap`).
     pub fn check_overlap(&self, tables: &[Arc<Table>], lev: usize) -> bool {
@@ -611,8 +625,10 @@ impl LevelHandler {
             metrics::add_level(metered, metrics::LSM_GETS, self.level, 1);
             let mut it = t.iter(false, true);
             it.seek(key);
-            if let Some(e) = it.error() {
-                return Err(e);
+            if let Some(u) = it.error()
+                && !u.is_past_prefix(parse_key(key), true, false)
+            {
+                return Err(u.error);
             }
             if !it.valid() || !same_key(key, it.key()) {
                 continue;

@@ -467,7 +467,7 @@ impl Table {
     }
 
     /// Records that a block could not be read, and logs it the first time.
-    fn mark_corrupt(&self, e: &Error) {
+    pub(crate) fn mark_corrupt(&self, e: &Error) {
         if !self.corrupt.swap(true, Ordering::Relaxed) {
             log::error!(
                 "Table {} is corrupt; compaction will leave it alone: {e}",

@@ -305,7 +305,17 @@ impl DB {
                 }
                 it.next();
             }
-            it.error().map_or(Ok(()), Err)
+            match it.error() {
+                // Otherwise there would be no way to get at the data.
+                Some(e) if self.inner.opt.read_only => {
+                    log::error!("Some banned namespaces may be visible: {e}");
+                    Ok(())
+                }
+                Some(e) => {
+                    Err(e).context("cannot tell which are banned (a read-only open can go on)")
+                }
+                None => Ok(()),
+            }
         })?;
         *self.inner.banned_namespaces.write().unwrap() = banned;
         Ok(())
@@ -600,6 +610,10 @@ impl DB {
     /// Deletes every key starting with one of `prefixes` (Go's
     /// `DropPrefix`). Writes and compactions pause meanwhile.
     ///
+    /// It fails if it has to read a corrupt table, one that also holds other
+    /// keys. Some of the keys may be gone then, but the others keep their
+    /// newest version.
+    ///
     /// # Panics
     /// In read-only mode.
     pub fn drop_prefix(&self, prefixes: &[&[u8]]) -> Result<()> {
@@ -615,12 +629,13 @@ impl DB {
         }
         let db = &*self.inner;
         {
-            // Flush the memtable without the prefixes (the flush queue is
-            // empty and writes are blocked).
+            // Flush the memtable (the flush queue is empty and writes are
+            // blocked). Go leaves out the prefixes here. But if a level then
+            // fails, older versions of the keys, even deleted ones, are back.
             let mut mem = db.mem.lock().unwrap();
             if let Some(mt) = mem.mt.take() {
                 if !mt.skiplist().is_empty()
-                    && let Err(e) = write::handle_memtable_flush(db, &mt, &filtered)
+                    && let Err(e) = write::handle_memtable_flush(db, &mt)
                 {
                     log::error!("While trying to flush memtable: {e}");
                     mem.mt = Some(mt);
