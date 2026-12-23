@@ -431,7 +431,8 @@ of them and on inputs that once crashed.
 Bugs found, all fixed with a regression test (Go has the first three):
 - **A read could race value log GC** (bank): GC moved a value and deleted its
   file between `Txn::get` and `Item::value`. The read failed; Go returns an
-  *empty value*. `Item::value` now looks up where the value went. Iterators
+  *empty value*. `Item::value` now looks up where the value went (another
+  file, or the LSM tree if `value_threshold` was raised). Iterators
   are also counted before they collect their tables, not after.
 - **`drop_prefix` deleted keys outside the prefix** (model test): prefixes were
   matched against internal keys, whose version starts with 0xff bytes, so
@@ -439,7 +440,7 @@ Bugs found, all fixed with a regression test (Go has the first three):
   stream ranges had the same mistake; all use `has_prefix` now.
 - **GC lost values after a corrupt entry** (reading the code): iteration stops
   there, and GC then deleted the file with the live values after it. It now
-  fails and keeps the file.
+  fails and keeps the file, and later runs pass over it.
 - Corrupt tables and logs (fuzzing): keys too short to have a version, an
   empty last block, and a snappy header that asks for gigabytes are errors
   now. A decompressed block is limited to 256 MiB.
@@ -459,6 +460,10 @@ Still open:
 - Running the benchmarks for both sides on an idle machine and writing the
   results to `crates/badger/benches/README.md` (so far only smoke-tested),
   then a profiling pass if time allows.
+- Compaction loses readable data when a table has a corrupt block (found in
+  review, also before Phase 8): `KvIterator` cannot report an error, so the
+  merge takes the bad block for the end of the table and the table is deleted.
+  Scans end early without an error for the same reason.
 - To decide: Go's `GetSequence`, `StreamDB`, `DB.Size`, the cache metrics and
   `PrintHistogram` are not ported. Port them or list them as out of scope.
 

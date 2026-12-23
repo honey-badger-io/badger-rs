@@ -82,6 +82,13 @@ impl std::fmt::Debug for Item<'_> {
     }
 }
 
+/// Where value log GC moved a value.
+enum Moved {
+    Vlog(ValuePointer),
+    /// Into the LSM tree: the value itself.
+    Inline(Vec<u8>),
+}
+
 impl<'a> Item<'a> {
     pub(crate) fn new(db: &'a DbInner, key: Vec<u8>, version: u64, vs: ValueStruct<'_>) -> Self {
         Item {
@@ -123,7 +130,10 @@ impl<'a> Item<'a> {
             // Value log GC may have moved the value and deleted the file
             // since the lookup.
             match self.moved_to() {
-                Some(new) if new != vp => vp = new,
+                Some(Moved::Inline(v)) if f.is_some() => {
+                    return Ok((f.take().expect("checked"))(&v));
+                }
+                Some(Moved::Vlog(new)) if new != vp => vp = new,
                 _ => {
                     log::error!(
                         "Unable to read: Key: {:?}, Version : {}, meta: {}, userMeta: {} \
@@ -140,17 +150,22 @@ impl<'a> Item<'a> {
     }
 
     /// Where the LSM tree now says this version's value is. GC writes a
-    /// moved value's new pointer before it deletes the old file.
-    fn moved_to(&self) -> Option<ValuePointer> {
+    /// moved value's new place before it deletes the old file. That is the
+    /// LSM tree itself if the value threshold was raised since the value was
+    /// first written.
+    fn moved_to(&self) -> Option<Moved> {
         let vs = self
             .db
             .get(&key_with_ts(&self.key, self.version))
             .ok()
             .flatten()?;
-        if vs.version != self.version || vs.meta & BIT_VALUE_POINTER == 0 {
+        if vs.version != self.version {
             return None;
         }
-        ValuePointer::decode(&vs.value).ok()
+        if vs.meta & BIT_VALUE_POINTER == 0 {
+            return Some(Moved::Inline(vs.value));
+        }
+        ValuePointer::decode(&vs.value).ok().map(Moved::Vlog)
     }
 
     /// A copy of the value.

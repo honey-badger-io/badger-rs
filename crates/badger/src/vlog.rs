@@ -30,6 +30,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,6 +94,10 @@ pub(crate) struct ValueLog {
     num_active_iterators: AtomicI64,
     /// Held while GC runs; only one GC at a time.
     gc_lock: Mutex<()>,
+    /// Files GC could not rewrite because of corrupt data. They are kept, and
+    /// GC passes over them so that it can still collect the others. Not
+    /// persisted: after a reopen, GC tries (and reports) them once more.
+    gc_corrupt: Mutex<BTreeSet<u32>>,
     /// While a GC rewrite runs, the DB's max version at its start
     /// (compaction must not drop newer versions; see `subcompact`).
     gc_active: AtomicBool,
@@ -121,6 +126,7 @@ impl ValueLog {
             discard_stats: None,
             num_active_iterators: AtomicI64::new(0),
             gc_lock: Mutex::new(()),
+            gc_corrupt: Mutex::new(BTreeSet::new()),
             gc_active: AtomicBool::new(false),
             gc_discard_ts: AtomicU64::new(0),
         };
@@ -505,6 +511,8 @@ impl ValueLog {
         for lf in &lfs {
             self.delete_log_file(lf)?;
         }
+        // File ids start again at 1.
+        self.gc_corrupt.lock().unwrap().clear();
         self.max_fid.store(0, Ordering::Release);
         log::info!("Value logs deleted. Creating value log file: 1");
         self.create_vlog_file()?;
@@ -513,12 +521,16 @@ impl ValueLog {
 
     /// The file with the most discardable data, if that is at least
     /// `discard_ratio` of it and it is not the file being written (Go's
-    /// `pickLog`).
+    /// `pickLog`). Passes over files GC found corrupt.
     fn pick_log(&self, discard_ratio: f64) -> Option<SharedFile> {
         let ds = self.discard_stats.as_ref()?;
         let files = self.files.read().unwrap();
+        let corrupt = self.gc_corrupt.lock().unwrap();
         loop {
-            let (fid, discard) = ds.lock().unwrap().max_discard();
+            let (fid, discard) = ds
+                .lock()
+                .unwrap()
+                .max_discard(|fid| !corrupt.contains(&fid));
             // File ids start at 1.
             if fid == 0 {
                 log::debug!("No file with discard stats");
@@ -598,7 +610,14 @@ pub(crate) fn run_gc(db: &DbInner, discard_ratio: f64) -> Result<()> {
         return Err(Error::NoRewrite);
     };
     let fid = lf.read().unwrap().fid;
-    rewrite(db, fid, &lf)?;
+    rewrite(db, fid, &lf).inspect_err(|e| {
+        if matches!(
+            e.root(),
+            Error::Corruption(_) | Error::ChecksumMismatch { .. }
+        ) {
+            vlog.gc_corrupt.lock().unwrap().insert(fid);
+        }
+    })?;
     if let Some(ds) = &vlog.discard_stats {
         ds.lock().unwrap().update(fid, -1)?;
     }
@@ -744,8 +763,10 @@ fn rewrite(db: &DbInner, fid: u32, lf: &SharedFile) -> Result<()> {
         })?;
         // Iteration stops at a corrupt entry. Deleting the file then would
         // lose every live value after it (Go does). Zeros are just the end
-        // of a file whose truncation a crash undid.
-        if file.data()[end as usize..].iter().any(|&b| b != 0) {
+        // of a file whose truncation a crash undid. A file shorter than its
+        // header (`end` is past its end) is corrupt too.
+        let rest = file.data().get(end as usize..);
+        if rest.is_none_or(|rest| rest.iter().any(|&b| b != 0)) {
             return Err(Error::corruption(format!(
                 "value log file {fid} has a corrupt entry at offset {end}; not deleting it"
             )));

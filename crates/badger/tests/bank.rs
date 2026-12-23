@@ -250,10 +250,10 @@ fn run_bank(name: &str, configure: impl Fn(Options) -> Options) {
     let stats = Stats::default();
     let stop = AtomicBool::new(false);
     let start = Instant::now();
-    // On a slow machine, carry on until GC had a file to rewrite.
+    // On a slow machine, carry on until GC rewrote a few files.
     let running = || {
         let secs = match stats.gc_rewrites.load(Ordering::Relaxed) {
-            0 => secs + 120,
+            0..5 => secs + 120,
             _ => secs,
         };
         !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(secs)
