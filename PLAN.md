@@ -455,8 +455,11 @@ Bugs found, all fixed with a regression test (Go has the first three):
   `checksum_verification_mode` says. A merge fails where the unread part
   starts; streams, backups, merge operators and `drop_prefix` return the
   error, and users check `Iterator::error`.
-- L0 compactions keep deletes while any other L0 table overlaps them. Go only
-  looks at lower levels, but L0 to L0 compactions can leave out older tables.
+- **Deleted keys came back** (review; Go has it too): L0 to L0 compactions
+  leave tables out, and L0 is in id order after a reopen, so a delete can go
+  down before older versions of its key. Compaction only looked at lower
+  levels before dropping it. It now keeps a delete if a table outside the
+  compaction, from L0 down, may hold the key (key range and bloom filter).
 - `drop_prefix` flushes the whole memtable first. Go leaves the prefix out, so
   if the drop then fails, older versions are visible again.
 
@@ -473,6 +476,9 @@ Still open:
 - Running the benchmarks for both sides on an idle machine and writing the
   results to `crates/badger/benches/README.md` (so far only smoke-tested),
   then a profiling pass if time allows.
+- A table whose index fails its checksum is left out when the DB is opened,
+  with only a log message (as in Go). Its keys are missing, and older versions
+  or deleted keys can show.
 - To decide: Go's `GetSequence`, `StreamDB`, `DB.Size`, the cache metrics and
   `PrintHistogram` are not ported. Port them or list them as out of scope.
 

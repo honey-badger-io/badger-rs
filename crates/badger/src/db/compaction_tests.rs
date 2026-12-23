@@ -1336,8 +1336,9 @@ fn l0_compaction_around_a_corrupt_table_keeps_deletes() {
     write_l0_table(dir.path(), "old00");
     let opt = corrupt_opts(dir.path());
     write_l0(opt.clone(), &[], &["key0010"]);
-    for k in ["a", "b", "c", "d"] {
-        write_l0(opt.clone(), &[(k, "x")], &[]);
+    // (Tables that do not overlap the corrupt one would go down.)
+    for i in 0..4 {
+        write_l0(opt.clone(), &[(&format!("key001{i}x"), "x")], &[]);
     }
     corrupt_middle(&sst_files(dir.path())[0]);
     age_tables(dir.path());
@@ -1353,21 +1354,91 @@ fn l0_compaction_around_a_corrupt_table_keeps_deletes() {
     db.close().unwrap();
 }
 
-/// The same for a delete that is below L0 already.
+/// The oldest data may be in an upper level: after a reopen, L0 is in the
+/// order of the table ids, and a merged table has a high one. A delete that
+/// went down before it must stay until it is gone. Other deletes may go.
 #[test]
-fn compaction_below_a_corrupt_l0_table_keeps_deletes() {
-    run_managed(opts, |db| {
-        create_and_open(db, &[("k", "old", 1, 0)], 0);
-        create_and_open(db, &[("k", "", 5, D)], 5);
-        create_and_open(db, &[("k", "older", 0, 0)], 6);
-        db.set_discard_ts(10);
-        tables(db, 0)[0].mark_corrupt(&Error::Eof);
-        let p = CompactionPriority::new(5, 1.0);
-        assert!(lc(db).do_compact(&db.inner, -1, p).unwrap());
-        assert_eq!(tables(db, 5).len(), 0);
-        let got = db.view(|txn| txn.get(b"k").map(|_| ()));
-        assert!(matches!(got, Err(Error::KeyNotFound)), "{got:?}");
-    });
+fn compaction_keeps_deletes_of_keys_in_upper_levels() {
+    // The delete goes from L5 to L6, or is rewritten in L6.
+    for (this, upper) in [(5, 0), (5, 4), (6, 0), (6, 5)] {
+        run_managed(opts, |db| {
+            create_and_open(db, &[("a", "x", 1, 0), ("k", "old", 2, 0)], upper);
+            create_and_open(db, &[("b", "", 9, D), ("k", "", 10, D)], this);
+            db.set_discard_ts(20);
+            let mut cd = cdef(db, this, 6);
+            if this == 6 {
+                cd.bot.clear();
+            }
+            lc(db)
+                .run_compact_def(&db.inner, -1, this, &mut cd)
+                .unwrap();
+            let got = db.view(|txn| txn.get(b"k").map(|_| ()));
+            assert!(matches!(got, Err(Error::KeyNotFound)), "{this} {upper}");
+            let left: u32 = tables(db, 6).iter().map(|t| t.key_count()).sum();
+            assert_eq!(left, 1, "{this} {upper}: b is in no other table");
+        });
+    }
+}
+
+/// L0 tables that do not overlap a corrupt one go down past it.
+#[test]
+fn l0_tables_beside_a_corrupt_one_go_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = corrupt_opts(dir.path());
+    write_l0_table(dir.path(), "v");
+    write_l0(opt.clone(), &[("a", "1")], &[]);
+    write_l0(opt.clone(), &[("key0001", "new"), ("m", "1")], &[]);
+    write_l0(opt.clone(), &[("a", "2"), ("b", "2")], &[]);
+    // Overlaps the second newest, which stays.
+    write_l0(opt.clone(), &[("m", "2")], &[]);
+    corrupt_middle(&sst_files(dir.path())[0]);
+    let db = DB::open(opt).unwrap();
+    let compact = || lc(&db).do_compact(&db.inner, -1, CompactionPriority::new(0, 1.0));
+    assert!(compact().is_err());
+    assert!(compact().unwrap());
+    assert!(!compact().unwrap());
+    assert_eq!(tables(&db, 0).len(), 3);
+    for (k, v) in [("a", "2"), ("b", "2"), ("m", "2"), ("key0001", "new")] {
+        assert_eq!(get5(&db, k).as_deref(), Some(v));
+    }
+    db.close().unwrap();
+}
+
+/// Tables that hold only the prefix can be dropped wherever they are
+/// corrupt.
+#[test]
+fn drop_prefix_of_a_corrupt_table() {
+    for middle in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        write_l0_table(dir.path(), "v");
+        let path = &sst_files(dir.path())[0];
+        if middle {
+            corrupt_middle(path);
+        } else {
+            let mut bytes = std::fs::read(path).unwrap();
+            bytes[..200].fill(0);
+            std::fs::write(path, bytes).unwrap();
+        }
+        let db = DB::open(corrupt_opts(dir.path())).unwrap();
+        db.drop_prefix(&[b"key"]).unwrap();
+        assert_eq!(db.tables().len(), 0, "{middle}");
+        assert_eq!(readable(&db), 0);
+        db.close().unwrap();
+    }
+}
+
+/// Dropping a whole L0 table counts its values for value log GC.
+#[test]
+fn drop_prefix_updates_discard_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = opts(dir.path()).with_value_threshold(1024);
+    let value = "v".repeat(5000);
+    write_l0(opt.clone(), &[("key1", &value), ("key2", &value)], &[]);
+    let db = DB::open(opt).unwrap();
+    db.drop_prefix(&[b"key"]).unwrap();
+    assert_eq!(db.tables().len(), 0);
+    assert!(db.inner.vlog.discard_of(1) > 10_000);
+    db.close().unwrap();
 }
 
 /// Wherever the corrupt table is, L0 shrinks: the tables older than it go
@@ -1627,4 +1698,231 @@ fn open_with_unreadable_banned_namespaces() {
     let key = [&(0x20u64 << 56).to_be_bytes()[..], &7u32.to_be_bytes()].concat();
     db.view(|txn| txn.get(&key).map(|_| ())).unwrap();
     db.close().unwrap();
+}
+
+/// Random writes, reopens, compactions, dropped prefixes and damaged blocks
+/// against a model. Every read is right or fails; none is silently wrong.
+mod damage {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 20) as usize % n
+        }
+    }
+
+    type Model = BTreeMap<String, String>;
+
+    fn options(dir: &std::path::Path) -> Options {
+        opts(dir)
+            .with_mem_table_size(1 << 20)
+            .with_value_threshold(1 << 10)
+            .with_block_size(128)
+            .with_compression(CompressionType::None)
+            .with_num_level_zero_tables_stall(1000)
+            // Damage must not pass for data.
+            .with_checksum_verification_mode(crate::options::ChecksumVerificationMode::OnBlockRead)
+    }
+
+    /// Reads everything in every way. Errors are fine if `damaged`.
+    fn check(db: &DB, model: &Model, damaged: bool, what: &str) {
+        db.view(|txn| {
+            for i in 0..KEYS {
+                let k = key(i);
+                match txn.get(k.as_bytes()).and_then(|item| item.value_copy()) {
+                    Ok(v) => assert_eq!(
+                        Some(v.as_slice()),
+                        model.get(&k).map(|v| v.as_bytes()),
+                        "{what}: {k}"
+                    ),
+                    Err(Error::KeyNotFound) => assert_eq!(None, model.get(&k), "{what}: {k}"),
+                    Err(e) => assert!(damaged, "{what}: {k}: {e}"),
+                }
+            }
+            for (reverse, prefix) in [(false, ""), (true, ""), (false, "k1"), (false, "k17")] {
+                let mut want: Vec<_> = model
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .collect();
+                if reverse {
+                    want.reverse();
+                }
+                let mut it = txn.iter(IteratorOptions {
+                    reverse,
+                    prefix: prefix.into(),
+                    prefetch_size: 3,
+                    ..Default::default()
+                });
+                let mut n = 0;
+                it.rewind();
+                while it.valid() {
+                    let got = (it.item().key().to_vec(), it.item().value_copy()?);
+                    let want = want
+                        .get(n)
+                        .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+                    assert_eq!(Some(got), want, "{what}: scan {reverse} {prefix} at {n}");
+                    n += 1;
+                    it.next();
+                }
+                match it.error() {
+                    None => assert_eq!(
+                        n,
+                        want.len(),
+                        "{what}: scan {reverse} {prefix} is incomplete"
+                    ),
+                    Some(e) => assert!(damaged, "{what}: {e}"),
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    const KEYS: usize = 30;
+
+    fn key(i: usize) -> String {
+        format!("k{i:02}")
+    }
+
+    /// Compacts a random level (as far as it can be).
+    fn compact(db: &DB, r: &mut Rng) -> Result<()> {
+        let filled: Vec<usize> = (0..7).filter(|&l| !tables(db, l).is_empty()).collect();
+        let Some(&level) = filled.get(r.below(filled.len().max(1))) else {
+            return Ok(());
+        };
+        if level == 6 {
+            let mut cd = cdef(db, 6, 6);
+            cd.top = vec![cd.top[r.below(cd.top.len())].clone()];
+            cd.bot.clear();
+            return lc(db).run_compact_def(&db.inner, -1, 6, &mut cd);
+        }
+        let mut t = lc(db).level_targets(&db.inner.opt);
+        t.base_level = filled.iter().copied().find(|&l| l > 0).unwrap_or(5).min(5);
+        t.file_sz = vec![1 << 20; 7];
+        let mut p = CompactionPriority::new(level, 1.0);
+        p.t = Some(t);
+        if r.below(2) == 0 {
+            p.adjusted = 0.5; // L0 to L0
+        }
+        lc(db).do_compact(&db.inner, 0, p).map(|_| ())
+    }
+
+    fn run(seed: u64, damage: bool) {
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = DB::open(options(dir.path())).unwrap();
+        let mut model = Model::new();
+        let mut damaged = false;
+        for step in 0..50 {
+            let what = format!("seed {seed} damage {damage} step {step}");
+            match r.below(20) {
+                0..8 => {
+                    // A table with a few keys close to each other.
+                    let base = r.below(KEYS);
+                    db.update(|txn| {
+                        for _ in 0..1 + r.below(5) {
+                            let k = key((base + r.below(8)) % KEYS);
+                            if r.below(5) < 2 {
+                                txn.delete(k.as_str())?;
+                                model.remove(&k);
+                            } else {
+                                let v = format!("{step}-{}", "v".repeat(r.below(60)));
+                                txn.set(k.as_str(), v.as_str())?;
+                                model.insert(k, v);
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                    db.close().unwrap();
+                    // The newest table is often too recent for L0 to L0.
+                    let files = sst_files(dir.path());
+                    let old = files.len() - r.below(2).min(files.len());
+                    for f in &files[..old] {
+                        let f = std::fs::File::options().write(true).open(f).unwrap();
+                        f.set_modified(SystemTime::now() - Duration::from_secs(60))
+                            .unwrap();
+                    }
+                    let mut undo = None;
+                    if damage && !files.is_empty() && r.below(6) == 0 {
+                        let f = &files[r.below(files.len())];
+                        let good = std::fs::read(f).unwrap();
+                        let mut bad = good.clone();
+                        bad[r.below(good.len() / 2)] ^= 0x55;
+                        std::fs::write(f, bad).unwrap();
+                        undo = Some((f, good));
+                    }
+                    // Damage to the index, or to the last block, shows when the
+                    // DB is opened: that fails, or leaves out the table, as in
+                    // Go. This test is about the other blocks.
+                    let opened = DB::open(options(dir.path()));
+                    db = match (opened, undo) {
+                        (Ok(db), Some(_)) if db.tables().len() == files.len() => {
+                            damaged = true;
+                            db
+                        }
+                        (opened, Some((f, good))) => {
+                            drop(opened);
+                            std::fs::write(f, good).unwrap();
+                            DB::open(options(dir.path())).unwrap()
+                        }
+                        (opened, None) => opened.unwrap_or_else(|e| panic!("{what}: {e}")),
+                    };
+                }
+                8..19 => {
+                    if let Err(e) = compact(&db, &mut r) {
+                        assert!(damaged, "{what}: {e}");
+                    }
+                }
+                _ => {
+                    let prefix = format!("k{}", r.below(3));
+                    let res = db.drop_prefix(&[prefix.as_bytes()]);
+                    if let Err(e) = res {
+                        assert!(damaged, "{what}: {e}");
+                        // Some keys may be gone, the others are as before.
+                        for i in 0..KEYS {
+                            let k = key(i);
+                            let got = db.view(|txn| txn.get(k.as_bytes()).map(|_| ()));
+                            if k.starts_with(&prefix) && matches!(got, Err(Error::KeyNotFound)) {
+                                model.remove(&k);
+                            } else if k.starts_with(&prefix) && got.is_err() {
+                                return; // cannot tell
+                            }
+                        }
+                    } else {
+                        model.retain(|k, _| !k.starts_with(&prefix));
+                    }
+                }
+            }
+            check(&db, &model, damaged, &what);
+        }
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn reads_are_right_or_fail() {
+        // More seeds: BADGER_DAMAGE_SEEDS=2000 cargo test --release ...
+        let seeds = std::env::var("BADGER_DAMAGE_SEEDS").map_or(24, |s| s.parse().unwrap());
+        let next = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    loop {
+                        let seed = next.fetch_add(1, Ordering::Relaxed);
+                        if seed >= seeds {
+                            return;
+                        }
+                        run(seed, seed.is_multiple_of(2));
+                    }
+                });
+            }
+        });
+    }
 }

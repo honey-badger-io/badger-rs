@@ -11,7 +11,8 @@
 //! left alone instead of deleted. Removed tables are marked
 //! [`Table::delete_on_drop`] instead of having their reference count dropped.
 //! An L0 → L0 compaction's output takes the place of its inputs in L0 (Go
-//! sorts L0 by smallest key after it, losing the age order).
+//! sorts L0 by smallest key after it, losing the age order). After a reopen it
+//! goes by its id, so nothing may rely on the age order for correctness.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -370,18 +371,21 @@ impl LevelsController {
         Ok(())
     }
 
-    /// Whether L0 may hold older versions of the keys in the compaction `cd`,
-    /// in tables that are not part of it. From L0, that is any other table:
-    /// L0 to L0 compactions leave out corrupt, big or busy ones. From below,
-    /// L0 should only hold newer versions, but a corrupt table stays behind.
-    /// (Go does not look, and may drop a delete that hides an older version.)
-    pub fn l0_overlaps_outside(&self, cd: &CompactDef) -> bool {
+    /// The tables from L0 to the compaction's next level that overlap it but
+    /// are not part of it. They normally hold newer versions, but may hold
+    /// older ones: L0 to L0 compactions leave tables out, and after a reopen
+    /// their output counts as newer than those.
+    pub fn overlapping_outside(&self, cd: &CompactDef) -> Vec<Arc<Table>> {
         let kr = KeyRange::of_tables(&cd.all_tables());
-        self.levels[0].read().tables.iter().any(|t| {
-            (cd.this_level == 0 || t.is_corrupt())
-                && !cd.top.iter().chain(&cd.bot).any(|c| c.id() == t.id())
-                && kr.overlaps_with(&KeyRange::of_tables(std::slice::from_ref(t)))
-        })
+        let is_input = |t: &Table| cd.top.iter().chain(&cd.bot).any(|c| c.id() == t.id());
+        // From L0 down, like the data: a table that moves is seen at least once.
+        self.levels[..=cd.next_level.max(cd.this_level)]
+            .iter()
+            .flat_map(|l| l.read().tables.clone())
+            .filter(|t| {
+                !is_input(t) && kr.overlaps_with(&KeyRange::of_tables(std::slice::from_ref(t)))
+            })
+            .collect()
     }
 
     /// Whether any level from `lev` on holds a table overlapping `tables`

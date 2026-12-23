@@ -658,7 +658,7 @@ impl DB {
         Ok(())
     }
 
-    /// The prefixes that have at least one key.
+    /// The prefixes that have at least one key, or may have in a corrupt table.
     fn filter_prefixes_to_drop(&self, prefixes: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
         let mut filtered = Vec::new();
         for &prefix in prefixes {
@@ -669,10 +669,7 @@ impl DB {
                     ..Default::default()
                 });
                 it.rewind();
-                match it.error() {
-                    Some(e) => Err(e),
-                    None => Ok(it.valid_for_prefix(prefix)),
-                }
+                Ok(it.valid_for_prefix(prefix) || it.error().is_some())
             })?;
             if found {
                 filtered.push(prefix.to_vec());
