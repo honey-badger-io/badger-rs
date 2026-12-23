@@ -32,7 +32,7 @@ use crate::iterator::{Item, Iterator, IteratorOptions};
 use crate::pb;
 use crate::txn::Txn;
 use crate::util::KvIterator;
-use crate::util::keys::parse_key;
+use crate::util::keys::{has_prefix, parse_key};
 
 /// A producer sends its batch once it is this big (Go's `batchSize`).
 const BATCH_SIZE: usize = 16 << 20;
@@ -111,7 +111,7 @@ fn estimate_size(db: &DbInner, prefix: &[u8]) -> (u64, u64) {
     let mut on_disk = 0;
     let mut uncompressed = 0;
     for ti in db.lc.table_info() {
-        if ti.left.starts_with(prefix) && ti.right.starts_with(prefix) {
+        if has_prefix(&ti.left, prefix) && has_prefix(&ti.right, prefix) {
             on_disk += ti.on_disk_size as u64;
             uncompressed += ti.uncompressed_size as u64;
         }
@@ -438,7 +438,7 @@ pub(crate) fn ranges(db: &DbInner, prefix: &[u8], num_ranges: usize) -> Vec<KeyR
     // Split at the last level's table boundaries...
     let mut splits: Vec<Vec<u8>> = tables
         .iter()
-        .filter(|t| t.level == max_level && t.right.starts_with(prefix))
+        .filter(|t| t.level == max_level && has_prefix(&t.right, prefix))
         .map(|t| parse_key(&t.right).to_vec())
         .collect();
     // ...or, if that is too coarse, at block boundaries of every table...
@@ -461,7 +461,7 @@ pub(crate) fn ranges(db: &DbInner, prefix: &[u8], num_ranges: usize) -> Vec<KeyR
             it.rewind();
             let mut count: usize = 0;
             while it.valid() {
-                if count.is_multiple_of(10_000) && it.key().starts_with(prefix) {
+                if count.is_multiple_of(10_000) && has_prefix(it.key(), prefix) {
                     splits.push(parse_key(it.key()).to_vec());
                 }
                 count += 1;

@@ -32,6 +32,7 @@ use crate::key_registry::{KeyRegistry, KeyRegistryOptions};
 use crate::levels::{LevelInfo, LevelsController, TableInfo, base_table_options};
 use crate::manifest::ManifestFile;
 use crate::memtable::{MemTable, open_mem_tables};
+use crate::metrics::{self, SizeReporter};
 use crate::options::Options;
 use crate::oracle::{CommitMark, Oracle};
 use crate::publisher::{self, Publisher};
@@ -58,6 +59,7 @@ pub struct DB {
     publisher: Option<JoinHandle<()>>,
     /// `None` while stopped (and always in read-only mode).
     compactors: Mutex<Option<Compactors>>,
+    _size_reporter: SizeReporter,
 }
 
 /// The compactor threads; dropping `stop` tells them to exit.
@@ -196,6 +198,7 @@ impl DB {
         });
 
         let mut db = DB {
+            _size_reporter: SizeReporter::start(&inner.opt)?,
             inner,
             writer: None,
             flusher: None,
@@ -801,12 +804,16 @@ impl DbInner {
             return Err(Error::DbClosed);
         }
         let version = parse_ts(key);
+        let metered = self.opt.metrics_enabled;
+        metrics::add(metered, metrics::GETS, 1);
         let mut max_vs: Option<OwnedValueStruct> = None;
         for mt in self.mem_tables() {
+            metrics::add(metered, metrics::MEMTABLE_GETS, 1);
             let Some(vs) = mt.skiplist().get(key) else {
                 continue;
             };
             if vs.version == version {
+                metrics::add(metered, metrics::GETS_WITH_RESULTS, 1);
                 return Ok(Some(vs.into()));
             }
             if max_vs.as_ref().is_none_or(|m| m.version < vs.version) {
@@ -842,7 +849,8 @@ impl DbInner {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Fails with [`Error::BannedKey`] if `key`'s namespace is banned.
+    /// Fails with [`Error::BannedKey`] if the namespace of `key` (a user key)
+    /// is banned.
     pub(crate) fn is_banned(&self, key: &[u8]) -> Result<()> {
         let Some(off) = self.opt.namespace_offset else {
             return Ok(());
@@ -878,9 +886,10 @@ impl DbInner {
             .iter_mut()
             .map(|e| e.estimate_size_and_set_threshold(threshold))
             .sum();
-        if entries.len() as u64 >= self.opt.max_batch_count()
-            || size as u64 >= self.opt.max_batch_size()
-        {
+        let metered = self.opt.metrics_enabled;
+        metrics::add(metered, metrics::BYTES_WRITTEN_USER, size as u64);
+        let count = entries.len() as u64;
+        if count >= self.opt.max_batch_count() || size as u64 >= self.opt.max_batch_size() {
             return Err(Error::TxnTooBig);
         }
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
@@ -899,6 +908,7 @@ impl DbInner {
             commit_mark,
         })
         .map_err(|_| Error::BlockedWrites)?;
+        metrics::add(metered, metrics::PUTS, count);
         Ok(done_rx)
     }
 }

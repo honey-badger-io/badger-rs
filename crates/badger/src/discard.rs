@@ -126,12 +126,12 @@ impl DiscardStats {
         }
     }
 
-    /// The file with the most discardable bytes, or `(0, 0)` if none (Go's
-    /// `MaxDiscard`).
-    pub fn max_discard(&self) -> (u32, i64) {
+    /// The file with the most discardable bytes among those `eligible`
+    /// accepts, or `(0, 0)` if none (Go's `MaxDiscard`).
+    pub fn max_discard(&self, eligible: impl Fn(u32) -> bool) -> (u32, i64) {
         let (mut max_fid, mut max_val) = (0, 0);
         self.iterate(|fid, val| {
-            if max_val < val {
+            if max_val < val && eligible(fid as u32) {
                 max_val = val;
                 max_fid = fid;
             }
@@ -169,7 +169,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ds = DiscardStats::open(dir.path()).unwrap();
         assert_eq!(ds.next_empty_slot, 0);
-        assert_eq!(ds.max_discard(), (0, 0));
+        assert_eq!(ds.max_discard(|_| true), (0, 0));
 
         for i in 0..20u32 {
             assert_eq!(ds.update(i, i as i64 * 100).unwrap(), i as i64 * 100);
@@ -183,7 +183,8 @@ mod tests {
         for i in 0..10u32 {
             assert_eq!(ds.update(i, -1).unwrap(), 0);
         }
-        assert_eq!(ds.max_discard(), (19, 1900));
+        assert_eq!(ds.max_discard(|_| true), (19, 1900));
+        assert_eq!(ds.max_discard(|fid| fid != 19), (18, 1800));
         assert_eq!(ds.update(19, 0).unwrap(), 1900);
         assert_eq!(ds.update(19, 5).unwrap(), 1905);
     }
@@ -204,7 +205,7 @@ mod tests {
         let mut seen = Vec::new();
         ds.iterate(|fid, val| seen.push((fid, val)));
         assert_eq!(seen, vec![(1, 10), (3, 30), (7, 70), (9, 90)]);
-        assert_eq!(ds.max_discard(), (9, 90));
+        assert_eq!(ds.max_discard(|_| true), (9, 90));
     }
 
     #[test]

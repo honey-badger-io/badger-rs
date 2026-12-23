@@ -330,7 +330,7 @@ pub fn replay_manifest_file(file: &mut File, ext_magic: u16) -> Result<(Manifest
     replay_manifest(&data, ext_magic)
 }
 
-fn replay_manifest(data: &[u8], ext_magic: u16) -> Result<(Manifest, u64)> {
+pub(crate) fn replay_manifest(data: &[u8], ext_magic: u16) -> Result<(Manifest, u64)> {
     let bad_magic = || Error::corruption("manifest has bad magic");
     if data.len() < 8 || &data[0..4] != MAGIC_TEXT {
         return Err(bad_magic());

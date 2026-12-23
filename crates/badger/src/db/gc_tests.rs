@@ -644,3 +644,229 @@ fn gc_write_back_does_not_resurrect_deleted_key() {
     assert!(matches!(got, Err(Error::KeyNotFound)), "{got:?}");
     db.close().unwrap();
 }
+
+/// GC moves a value and deletes its file while a transaction holds an item
+/// that points into it (no iterator is open to defer the delete). In Go the
+/// item then silently reads as empty. Found by the bank test.
+#[test]
+fn item_read_after_gc_moved_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    write_100(&db);
+    let first = db.inner.vlog.sorted_fids()[0];
+    let txn = db.new_transaction(false);
+    let item = txn.get(&key(0)).unwrap();
+    assert_eq!(ValuePointer::decode(&item.vptr).unwrap().fid, first);
+    // An item from an iterator that is closed before the value is read.
+    let from_iter = {
+        let mut it = txn.iter(IteratorOptions {
+            prefetch_values: false,
+            ..Default::default()
+        });
+        it.seek(&key(1));
+        it.item().clone()
+    };
+    // The snapshot's version is moved, though a newer one exists.
+    db.update(|txn| txn.set(key(0), "new")).unwrap();
+
+    rewrite_first_file(&db);
+    assert!(!db.inner.vlog.sorted_fids().contains(&first));
+    assert_eq!(item.value_copy().unwrap(), big_value(0));
+    assert_eq!(from_iter.value_copy().unwrap(), big_value(1));
+    // And again, after the copy moved too.
+    while db.inner.vlog.sorted_fids().len() > 1 && db.inner.vlog.sorted_fids()[0] < 8 {
+        rewrite_first_file(&db);
+    }
+    assert_eq!(item.value_copy().unwrap(), big_value(0));
+    drop(from_iter);
+    drop(item);
+    drop(txn);
+    assert_eq!(get(&db, &key(0)).unwrap(), b"new");
+    db.close().unwrap();
+}
+
+/// An internal key ends in its inverted version, which starts with 0xff
+/// bytes: `a` must not be taken for a key with the prefix `a\xff` (as in
+/// Go). Found by `tests/model.rs`.
+#[test]
+fn version_bytes_are_not_part_of_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = drop_options(dir.path()).with_namespace_offset(Some(0));
+    let db = DB::open(opt).unwrap();
+    let sub = db
+        .subscribe(&[crate::pb::Match {
+            prefix: b"a\xff".to_vec(),
+            ignore_bytes: String::new(),
+        }])
+        .unwrap();
+    let set = |k: &[u8]| db.update(|txn| txn.set(k, k)).unwrap();
+
+    // From the memtable, from L0 and from a lower level.
+    for flattened in [false, true] {
+        set(b"a");
+        set(b"a\xff\xff");
+        if flattened {
+            db.drop_prefix(&[b"a\xff\xff"]).unwrap(); // flushes
+            set(b"a\xff\xff");
+            db.flatten(1).unwrap();
+        }
+        db.drop_prefix(&[b"a\xff"]).unwrap();
+        assert_eq!(get(&db, b"a").unwrap(), b"a");
+        assert_eq!(num_keys(&db), 1);
+    }
+
+    // Too short to have a namespace, so none can be banned.
+    db.ban_namespace(u64::from_be_bytes(*b"a\xff\xff\xff\xff\xff\xff\xff"))
+        .unwrap();
+    assert_eq!(num_keys(&db), 1, "the iterator hid a key get finds");
+
+    db.close().unwrap();
+    while let Some(list) = sub.recv() {
+        for kv in list.kv {
+            assert_eq!(kv.key, b"a\xff\xff", "published to the wrong prefix");
+        }
+    }
+}
+
+/// One flipped bit in a value log file costs one value, not (as in Go) every
+/// value after it once GC deletes the file.
+#[test]
+fn gc_keeps_a_file_with_a_corrupt_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    write_100(&db);
+    let first = db.inner.vlog.sorted_fids()[0];
+    db.close().unwrap();
+    let path = crate::vlog::vlog_file_path(dir.path(), first);
+    let good = fs::read(&path).unwrap();
+    let mut bytes = good.clone();
+    bytes[5 * (32 << 10)] ^= 1;
+    fs::write(&path, bytes).unwrap();
+
+    let readable = |db: &DB| {
+        (0..100)
+            .filter(|&i| get(db, &key(i)).is_ok_and(|v| v == big_value(i)))
+            .count()
+    };
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    let err = crate::vlog::rewrite_for_test(&db.inner, first).unwrap_err();
+    assert!(err.to_string().contains("corrupt entry"), "{err}");
+    assert_eq!(readable(&db), 99);
+    db.close().unwrap();
+
+    // Zeros after the last entry are fine.
+    let mut bytes = good;
+    bytes.resize(bytes.len() + 5000, 0);
+    fs::write(&path, bytes).unwrap();
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    crate::vlog::rewrite_for_test(&db.inner, first).unwrap();
+    assert!(!db.inner.vlog.sorted_fids().contains(&first));
+    assert_eq!(readable(&db), 100);
+    db.close().unwrap();
+}
+
+/// Records most of file `fid` as garbage, so that GC picks it. A higher
+/// `rank` is picked first.
+fn mark_garbage(db: &DB, fid: u32, rank: i64) {
+    let stats = [(fid, (1 << 30) + rank)].into_iter().collect();
+    db.inner.vlog.update_discard_stats(&stats);
+}
+
+/// GC reports a corrupt file once, keeps it, and still collects the others.
+#[test]
+fn gc_passes_over_corrupt_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    write_100(&db);
+    let fids = db.inner.vlog.sorted_fids();
+    let (flipped, short, good) = (fids[0], fids[1], fids[2]);
+    db.close().unwrap();
+    let path = crate::vlog::vlog_file_path(dir.path(), flipped);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[5 * (32 << 10)] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    // Shorter than the file header.
+    let path = crate::vlog::vlog_file_path(dir.path(), short);
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..5]).unwrap();
+
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    mark_garbage(&db, flipped, 3);
+    mark_garbage(&db, short, 2);
+    mark_garbage(&db, good, 1);
+    for _ in [flipped, short] {
+        let err = db.run_value_log_gc(0.5).unwrap_err();
+        assert!(err.to_string().contains("corrupt entry"), "{err}");
+    }
+    db.run_value_log_gc(0.5).unwrap();
+    let err = db.run_value_log_gc(0.5).unwrap_err();
+    assert!(matches!(err.root(), Error::NoRewrite), "{err}");
+    let left = db.inner.vlog.sorted_fids();
+    assert!(left.contains(&flipped) && left.contains(&short), "{left:?}");
+    assert!(!left.contains(&good), "{left:?}");
+
+    // File ids start again after drop_all: the new files are not corrupt.
+    db.drop_all().unwrap();
+    write_100(&db);
+    assert!(db.inner.vlog.sorted_fids()[..2] == [flipped, short]);
+    mark_garbage(&db, flipped, 0);
+    db.run_value_log_gc(0.5).unwrap();
+    assert!(!db.inner.vlog.sorted_fids().contains(&flipped));
+    db.close().unwrap();
+}
+
+/// With a higher value threshold than when the value was written, GC moves it
+/// into the LSM tree instead of another value log file.
+#[test]
+fn item_read_after_gc_moved_its_value_inline() {
+    let dir = tempfile::tempdir().unwrap();
+    let value = vec![7u8; 2000];
+    let db = DB::open(gc_options(dir.path())).unwrap();
+    db.update(|txn| txn.set(key(0), value.clone())).unwrap();
+    db.close().unwrap();
+
+    // Opening starts a new value log file.
+    let db = DB::open(gc_options(dir.path()).with_value_threshold(4096)).unwrap();
+    let txn = db.new_transaction(false);
+    let item = txn.get(&key(0)).unwrap();
+    let first = ValuePointer::decode(&item.vptr).unwrap().fid;
+    crate::vlog::rewrite_for_test(&db.inner, first).unwrap();
+    assert!(!db.inner.vlog.sorted_fids().contains(&first));
+    assert_eq!(item.value_copy().unwrap(), value);
+    drop(item);
+    drop(txn);
+    db.close().unwrap();
+}
+
+/// Dropping a prefix discards the tables below that hold nothing else
+/// without reading them. A table with only `a` is not one for `a\xff`.
+#[test]
+fn drop_prefix_keeps_a_bottom_table_of_a_shorter_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = drop_options(dir.path()).with_num_compactors(0);
+    let db = DB::open(opt.clone().with_compact_l0_on_close(true)).unwrap();
+    db.update(|txn| txn.set(b"a", b"bottom")).unwrap();
+    db.close().unwrap();
+    // An L0 table around it.
+    let opt = opt.with_compact_l0_on_close(false);
+    let db = DB::open(opt.clone()).unwrap();
+    db.update(|txn| {
+        txn.set(b"A", b"top")?;
+        txn.set(b"a\xff\xff", b"top")
+    })
+    .unwrap();
+    db.close().unwrap();
+
+    let db = DB::open(opt).unwrap();
+    let mut levels: Vec<usize> = db.tables().iter().map(|t| t.level).collect();
+    levels.sort_unstable();
+    assert!(
+        levels.len() == 2 && levels[0] == 0 && levels[1] > 0,
+        "{levels:?}"
+    );
+    db.drop_prefix(&[b"a\xff"]).unwrap();
+    assert_eq!(get(&db, b"a").unwrap(), b"bottom");
+    assert_eq!(get(&db, b"A").unwrap(), b"top");
+    assert_eq!(num_keys(&db), 2);
+    db.close().unwrap();
+}

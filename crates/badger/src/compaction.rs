@@ -38,13 +38,14 @@ use crate::error::{Error, Result, ResultExt};
 use crate::iterator::is_deleted_or_expired;
 use crate::levels::{LevelState, LevelsController, hex, overlapping_tables};
 use crate::manifest::{new_create_change, new_delete_change};
+use crate::metrics;
 use crate::options::Options;
 use crate::pb;
 use crate::structs::{
     BIT_DISCARD_EARLIER_VERSIONS, BIT_MERGE_ENTRY, BIT_VALUE_POINTER, ValuePointer,
 };
 use crate::table::{ConcatIterator, MergeIterator, Table, TableBuilder, new_filename};
-use crate::util::keys::{compare_keys, key_with_ts, parse_key, parse_ts, same_key};
+use crate::util::keys::{compare_keys, has_prefix, key_with_ts, parse_key, parse_ts, same_key};
 use crate::util::value::ValueStruct;
 use crate::util::{KvIterator, sync_dir};
 
@@ -289,12 +290,12 @@ impl CompactDef {
 }
 
 fn has_any_prefixes(key: &[u8], prefixes: &[Vec<u8>]) -> bool {
-    prefixes.iter().any(|p| key.starts_with(p))
+    prefixes.iter().any(|p| has_prefix(key, p))
 }
 
 /// Whether `t` may hold a key starting with `prefix` (Go's `containsPrefix`).
 pub(crate) fn contains_prefix(t: &Arc<Table>, prefix: &[u8]) -> bool {
-    let (small, large) = (t.smallest(), t.biggest());
+    let (small, large) = (parse_key(t.smallest()), parse_key(t.biggest()));
     if small.starts_with(prefix) || large.starts_with(prefix) {
         return true;
     }
@@ -302,7 +303,7 @@ pub(crate) fn contains_prefix(t: &Arc<Table>, prefix: &[u8]) -> bool {
         // The range covers the prefix, but a key with it may not exist.
         let mut it = t.iter(false, true);
         it.seek(&key_with_ts(prefix, u64::MAX));
-        return it.valid() && it.key().starts_with(prefix);
+        return it.valid() && has_prefix(it.key(), prefix);
     }
     false
 }
@@ -698,6 +699,8 @@ impl LevelsController {
         lev: usize,
         cd: &CompactDef,
     ) -> Result<Vec<Arc<Table>>> {
+        let n = cd.top.len() + cd.bot.len();
+        let _compacting = metrics::CompactingTables::new(db.opt.metrics_enabled, n);
         // Bottom tables made only of dropped prefixes can go without reading.
         let valid: Vec<Arc<Table>> = cd
             .bot
@@ -705,7 +708,7 @@ impl LevelsController {
             .filter(|t| {
                 !cd.drop_prefixes
                     .iter()
-                    .any(|p| t.smallest().starts_with(p) && t.biggest().starts_with(p))
+                    .any(|p| has_prefix(t.smallest(), p) && has_prefix(t.biggest(), p))
             })
             .cloned()
             .collect();
@@ -1003,6 +1006,9 @@ impl LevelsController {
             }
             return Err(e);
         }
+        let written = new_tables.iter().map(|t| t.size()).sum();
+        let metered = db.opt.metrics_enabled;
+        metrics::add_level(metered, metrics::BYTES_COMPACTED, cd.next_level, written);
         // Readers go from L0 down, so add to the next level before removing
         // from this one.
         self.levels[cd.next_level].replace_tables(&cd.bot, &new_tables);

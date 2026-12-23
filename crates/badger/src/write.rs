@@ -22,10 +22,12 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use crate::db::{DbInner, WRITE_CH_CAPACITY};
 use crate::error::{Error, Result, ResultExt};
 use crate::memtable::MemTable;
+use crate::metrics;
 use crate::oracle::CommitMark;
 use crate::structs::{BIT_VALUE_POINTER, Entry, ValuePointer};
 use crate::table::{Table, TableBuilder, new_filename};
 use crate::util::KvIterator;
+use crate::util::keys::has_prefix;
 use crate::util::value::ValueStruct;
 
 /// A batch of entries to write atomically, and where to report the result.
@@ -51,9 +53,20 @@ pub(crate) fn write_loop(db: &DbInner, rx: Receiver<Request>) {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+        let pending = |n: usize| {
+            let opt = &db.opt;
+            metrics::set_dir(
+                opt.metrics_enabled,
+                metrics::PENDING_WRITES,
+                &opt.dir,
+                n as u64,
+            );
+        };
+        pending(reqs.len());
         if let Err(e) = write_requests(db, &mut reqs) {
             log::error!("writeRequests: {e}");
         }
+        pending(0);
     }
 }
 
@@ -221,7 +234,7 @@ pub(crate) fn handle_memtable_flush(
     let mut it = mt.skiplist().uni_iter(false);
     it.rewind();
     while it.valid() {
-        if drop_prefixes.iter().any(|p| it.key().starts_with(p)) {
+        if drop_prefixes.iter().any(|p| has_prefix(it.key(), p)) {
             it.next();
             continue;
         }
