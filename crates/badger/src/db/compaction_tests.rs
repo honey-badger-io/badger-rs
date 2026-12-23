@@ -1241,3 +1241,52 @@ fn compaction_below_l0_with_a_corrupt_table() {
         assert_eq!(tables(db, 5).len(), 0);
     });
 }
+
+/// Compaction verifies checksums though reads do not by default: it must not
+/// write a damaged value again under a new checksum. In L0 and below it.
+#[test]
+fn compaction_verifies_checksums() {
+    for below in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let opt = corrupt_opts(dir.path()).with_compression(CompressionType::None);
+        let write = |opt: Options, value: &str| {
+            let db = DB::open(opt).unwrap();
+            let mut wb = db.new_write_batch();
+            for i in 0..1000 {
+                wb.set(format!("key{i:04}"), format!("{value}-{i:0>60}"))
+                    .unwrap();
+            }
+            wb.flush().unwrap();
+            db.close().unwrap();
+        };
+        write(opt.clone().with_compact_l0_on_close(below), "first");
+        let files = sst_files(dir.path());
+        assert_eq!(files.len(), 1);
+        let mut bytes = std::fs::read(&files[0]).unwrap();
+        let mid = bytes.len() / 2;
+        let at = mid
+            + bytes[mid..]
+                .windows(6)
+                .position(|w| w == b"first-")
+                .unwrap();
+        bytes[at] ^= 1;
+        std::fs::write(&files[0], bytes).unwrap();
+        if below {
+            write(opt.clone(), "second");
+        }
+        let files = sst_files(dir.path());
+
+        let db = DB::open(opt).unwrap();
+        assert_eq!(tables(&db, 0).len(), 1);
+        assert_eq!(files.len(), 1 + below as usize);
+        // Unverified blocks in the cache do not get around it.
+        assert_eq!(readable(&db), 1000);
+        let err = lc(&db)
+            .do_compact(&db.inner, 0, CompactionPriority::new(0, 1.0))
+            .unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert_eq!(sst_files(dir.path()), files);
+        assert_eq!(readable(&db), 1000);
+        db.close().unwrap();
+    }
+}

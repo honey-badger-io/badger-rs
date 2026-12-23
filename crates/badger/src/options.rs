@@ -144,6 +144,7 @@ pub struct Options {
 
     /// Skip the directory lock. Dangerous: concurrent instances corrupt data.
     pub bypass_lock_guard: bool,
+    /// When reads verify block checksums. Compaction always does.
     pub checksum_verification_mode: ChecksumVerificationMode,
     /// Check transactions for conflicts. Off is faster.
     pub detect_conflicts: bool,

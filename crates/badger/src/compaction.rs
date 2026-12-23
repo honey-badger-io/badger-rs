@@ -751,14 +751,14 @@ impl LevelsController {
             if lev == 0 {
                 // Newest first: the merge prefers earlier iterators.
                 for t in cd.top.iter().rev() {
-                    iters.push(Box::new(t.iter(false, false)));
+                    iters.push(Box::new(t.compaction_iter()));
                 }
             } else if let Some(t) = cd.top.first() {
                 assert_eq!(cd.top.len(), 1);
-                iters.push(Box::new(t.iter(false, false)));
+                iters.push(Box::new(t.compaction_iter()));
             }
             if !valid.is_empty() {
-                iters.push(Box::new(ConcatIterator::new(valid.clone(), false, false)));
+                iters.push(Box::new(ConcatIterator::for_compaction(valid.clone())));
             }
             MergeIterator::merge(iters, false)
         };

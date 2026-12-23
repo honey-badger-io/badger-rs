@@ -456,6 +456,16 @@ impl Table {
         Ok(block)
     }
 
+    /// Reads block `idx` and checks its checksum, whatever the checksum mode
+    /// (which may not have applied to a cached block).
+    fn verified_block(&self, idx: usize) -> Result<Arc<Block>> {
+        let block = self.block(idx, false)?;
+        block
+            .verify_checksum()
+            .with_context(|| format!("block {idx}"))?;
+        Ok(block)
+    }
+
     /// Records that a block could not be read, and logs it the first time.
     fn mark_corrupt(&self, e: &Error) {
         if !self.corrupt.swap(true, Ordering::Relaxed) {
@@ -505,6 +515,13 @@ impl Table {
     /// block cache.
     pub fn iter(self: &Arc<Self>, reversed: bool, use_cache: bool) -> TableIterator {
         TableIterator::new(Arc::clone(self), reversed, use_cache)
+    }
+
+    /// A forward iterator for compaction: it leaves the block cache alone and
+    /// always verifies checksums. Compaction would otherwise write damaged
+    /// data again under a new, valid checksum, and delete the evidence.
+    pub(crate) fn compaction_iter(self: &Arc<Self>) -> TableIterator {
+        TableIterator::new(Arc::clone(self), false, false).verified()
     }
 
     /// Whether the bloom filter rules out a key with this hash

@@ -19,6 +19,8 @@ pub struct TableIterator {
     err: Option<IterError>,
     reversed: bool,
     use_cache: bool,
+    /// Check every block's checksum, whatever the table's checksum mode.
+    verify: bool,
 }
 
 impl TableIterator {
@@ -31,7 +33,13 @@ impl TableIterator {
             err: Some(IterError::Eof),
             reversed,
             use_cache,
+            verify: false,
         }
+    }
+
+    pub(super) fn verified(mut self) -> Self {
+        self.verify = true;
+        self
     }
 
     pub fn table(&self) -> &Arc<Table> {
@@ -51,7 +59,12 @@ impl TableIterator {
 
     /// Loads block `idx` into the block iterator. Returns false on error.
     fn load_block(&mut self, idx: isize) -> bool {
-        match self.table.block(idx as usize, self.use_cache) {
+        let block = if self.verify {
+            self.table.verified_block(idx as usize)
+        } else {
+            self.table.block(idx as usize, self.use_cache)
+        };
+        match block {
             Ok(block) => {
                 self.bi.set_block(block);
                 true
@@ -244,6 +257,8 @@ pub struct ConcatIterator {
     cur: Option<usize>,
     reversed: bool,
     use_cache: bool,
+    /// Use [`Table::compaction_iter`].
+    compaction: bool,
 }
 
 impl ConcatIterator {
@@ -255,6 +270,15 @@ impl ConcatIterator {
             cur: None,
             reversed,
             use_cache,
+            compaction: false,
+        }
+    }
+
+    /// Goes forward over the tables' [`Table::compaction_iter`]s.
+    pub(crate) fn for_compaction(tables: Vec<Arc<Table>>) -> Self {
+        ConcatIterator {
+            compaction: true,
+            ..Self::new(tables, false, false)
         }
     }
 
@@ -265,7 +289,12 @@ impl ConcatIterator {
         }
         let idx = idx as usize;
         if self.iters[idx].is_none() {
-            self.iters[idx] = Some(self.tables[idx].iter(self.reversed, self.use_cache));
+            let t = &self.tables[idx];
+            self.iters[idx] = Some(if self.compaction {
+                t.compaction_iter()
+            } else {
+                t.iter(self.reversed, self.use_cache)
+            });
         }
         self.cur = Some(idx);
     }

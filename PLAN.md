@@ -450,7 +450,8 @@ Bugs found, all fixed with a regression test (Go has the first three):
   Phase 8): iterators could not report an error, so a bad block passed for the
   end of its table, and the table was then deleted. `KvIterator::error` now
   reports it. The compaction fails, keeps its tables, and later ones pass over
-  the corrupt table. Merges stop at an error, and streams, backups, merge
+  the corrupt table. Unlike Go, compaction also verifies every block's
+  checksum, whatever `checksum_verification_mode` says. Merges stop at an error, and streams, backups, merge
   operators and `drop_prefix` return it; users check `Iterator::error`.
 
 Deviations:
