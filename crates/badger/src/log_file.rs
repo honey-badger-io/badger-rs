@@ -31,17 +31,21 @@ use std::sync::Arc;
 use crate::error::{Error, Result, ResultExt};
 use crate::key_registry::KeyRegistry;
 use crate::pb;
-use crate::structs::{BIT_FIN_TXN, BIT_TXN, Entry, Header, ValuePointer};
+use crate::structs::{
+    BIT_DELETE, BIT_DISCARD_EARLIER_VERSIONS, BIT_FIN_TXN, BIT_MERGE_ENTRY, BIT_TXN,
+    BIT_VALUE_POINTER, Entry, Header, ValuePointer,
+};
 use crate::util::MmapFile;
 use crate::util::encrypt::{BLOCK_SIZE, xor_block_alloc, xor_block_stream};
 use crate::util::keys::{TS_SIZE, parse_ts};
+use crate::util::range_crc::RangeCrc;
 use crate::util::varint::MAX_VARINT_LEN64;
 
 /// Size of the file header: key id (8) and base IV (12). Go's `vlogHeaderSize`.
 pub const VLOG_HEADER_SIZE: u32 = 20;
 
 /// Size of the CRC after each entry.
-const CRC_SIZE: usize = 4;
+pub(crate) const CRC_SIZE: usize = 4;
 
 /// Keys end in an 8-byte version and must fit in a `u16`. Replay treats
 /// anything else as corruption, so the log ends there.
@@ -57,6 +61,8 @@ pub struct LogFile {
     base_iv: [u8; 12],
     /// Where the next entry goes.
     pub write_at: u32,
+    /// Damage was found in the file: always verify what is read from it.
+    pub damaged: bool,
 }
 
 impl LogFile {
@@ -80,6 +86,7 @@ impl LogFile {
             data_key: None,
             base_iv: [0; 12],
             write_at: VLOG_HEADER_SIZE,
+            damaged: false,
         };
         if new {
             if let Err(e) = lf.bootstrap(registry) {
@@ -117,6 +124,7 @@ impl LogFile {
             data_key: None,
             base_iv: [0; 12],
             write_at: VLOG_HEADER_SIZE,
+            damaged: false,
         };
         lf.read_file_header(registry)?;
         Ok(lf)
@@ -412,6 +420,51 @@ impl LogFile {
         Ok(valid_end)
     }
 
+    /// Where the entries of a value log file end, and the offset of the first
+    /// damaged part before that, if any. What follows the end is empty, or an
+    /// entry that a crash left unfinished.
+    ///
+    /// Unlike [`LogFile::iterate`], this goes on after a damaged entry: it
+    /// looks for the next valid one at every offset. That can also find an
+    /// encoded entry inside the value of an unfinished one, which then counts
+    /// as damaged: the two cannot be told apart.
+    pub fn data_end(&self) -> (u32, Option<u32>) {
+        let data = &self.mmap.data()[..self.size as usize];
+        let mut end = VLOG_HEADER_SIZE as usize;
+        while let Some((kv_end, crc)) = data.get(end..).and_then(entry_bounds)
+            && crc == crc32c::crc32c(&data[end..end + kv_end])
+        {
+            end += kv_end + CRC_SIZE;
+        }
+        let written = written_len(data);
+        if end >= written {
+            return (end as u32, None);
+        }
+
+        // The last CRC may end in zeros. (If it is 0, and the value ends in
+        // zeros too, the entry is missed: a chance of 1 in 2^32.)
+        let data = &data[..(written + CRC_SIZE).min(data.len())];
+        // From here on, garbage can claim any length, any number of times.
+        let crcs = RangeCrc::new(data);
+        let entry_len = |at: usize| {
+            let (kv_end, crc) = entry_bounds(data.get(at..)?)?;
+            (crc == crcs.crc(at, at + kv_end)).then_some(kv_end + CRC_SIZE)
+        };
+        const META: u8 =
+            BIT_DELETE | BIT_VALUE_POINTER | BIT_DISCARD_EARLIER_VERSIONS | BIT_MERGE_ENTRY;
+        let mut damaged = None;
+        while let Some(next) =
+            (end + 1..written).find(|&at| data[at] & !META == 0 && entry_len(at).is_some())
+        {
+            damaged.get_or_insert(end as u32);
+            end = next;
+            while let Some(len) = entry_len(end) {
+                end += len;
+            }
+        }
+        (end as u32, damaged)
+    }
+
     /// Reads and checks the entry at `offset` (Go's `safeRead.Entry`).
     /// `Ok(None)` means the end of the valid log: end of file, a truncated
     /// entry, a key of an impossible length or a CRC mismatch. A malformed varint is an
@@ -442,6 +495,32 @@ impl LogFile {
         };
         Ok(Some(entry_from(h, hlen, offset, kv)))
     }
+}
+
+/// For the entry at the start of `buf`: the length of what its CRC covers, and
+/// that CRC, not checked. `None` if there cannot be an entry.
+fn entry_bounds(buf: &[u8]) -> Option<(usize, u32)> {
+    let (h, hlen) = read_header(buf).ok()??;
+    if !KEY_LEN.contains(&h.klen) {
+        return None;
+    }
+    let kv_end = hlen + h.klen as usize + h.vlen as usize;
+    let crc = buf.get(kv_end..kv_end + CRC_SIZE)?;
+    Some((kv_end, u32::from_be_bytes(crc.try_into().unwrap())))
+}
+
+/// The length of `data` without the zeros at its end.
+fn written_len(data: &[u8]) -> usize {
+    // Files are preallocated, so there can be gigabytes of them.
+    static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
+    let mut len = data.len();
+    for chunk in data.rchunks(ZEROS.len()) {
+        if *chunk != ZEROS[..chunk.len()] {
+            return len - chunk.iter().rev().take_while(|&&b| b == 0).count();
+        }
+        len -= chunk.len();
+    }
+    0
 }
 
 fn entry_from(h: Header, hlen: usize, offset: u32, mut kv: Vec<u8>) -> Entry {
@@ -495,4 +574,110 @@ fn read_header(buf: &[u8]) -> Result<Option<(Header, usize)>> {
         },
         i,
     )))
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    fn registry() -> KeyRegistry {
+        KeyRegistry::with_key(pb::DataKey {
+            key_id: 1,
+            data: vec![7; 16],
+            ..Default::default()
+        })
+    }
+
+    /// [`LogFile::data_end`] the simple and slow way.
+    fn naive_data_end(data: &[u8]) -> (u32, Option<u32>) {
+        let entry_len = |at: usize| {
+            let (kv_end, crc) = entry_bounds(data.get(at..)?)?;
+            (crc == crc32c::crc32c(&data[at..at + kv_end])).then_some(kv_end + 4)
+        };
+        let (mut at, mut end, mut damaged) = (20, 20, None);
+        while at < data.len() {
+            // Bits 4 to 7 are never set in the value log, but the search only
+            // relies on that where it has to guess.
+            if let Some(len) = entry_len(at)
+                && (at == end || data[at] < 16)
+            {
+                if at > end {
+                    damaged.get_or_insert(end as u32);
+                }
+                at += len;
+                end = at;
+            } else {
+                at += 1;
+            }
+        }
+        (end as u32, damaged)
+    }
+
+    #[test]
+    fn data_end_matches_a_naive_search() {
+        let registry = registry();
+        let lf = LogFile::from_bytes(&[0; 20], &registry).unwrap();
+        let mut x = 88_172_645_463_325_252u64;
+        let mut below = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        let mut found = [0; 2];
+        for round in 0..3000 {
+            let mut file = vec![0; 20];
+            let mut starts = vec![];
+            for _ in 0..1 + below(7) {
+                let mut value: Vec<u8> = (0..below(60)).map(|_| below(256) as u8).collect();
+                match below(8) {
+                    0 => value.extend([0; 10]),
+                    // Encoded entries.
+                    1 => value.extend_from_slice(&file[20..]),
+                    // Past the step of `RangeCrc`.
+                    2 if round % 20 == 0 => value.resize(8000 + below(1000), 5),
+                    _ => {}
+                }
+                let mut e = Entry::new(vec![1; 8 + below(4)], value);
+                e.meta = if below(10) == 0 { 16 } else { below(16) as u8 };
+                // Often a CRC that ends in a zero.
+                let zero_end = below(3) == 0;
+                let start = file.len();
+                for expires_at in 1.. {
+                    e.expires_at = expires_at;
+                    file.truncate(start);
+                    lf.encode_entry(&mut file, &e, start as u32).unwrap();
+                    if !zero_end || file.ends_with(&[0]) {
+                        break;
+                    }
+                }
+                starts.push(start);
+            }
+            for _ in 0..below(3) {
+                let at = starts[below(starts.len())];
+                let at = (at + below(30)).min(file.len() - 1);
+                match below(4) {
+                    0 => file[at] ^= 1 << below(8),
+                    1 => file[at] = 0xff,
+                    2 => {
+                        let to = (at + below(50)).min(file.len());
+                        file[at..to].fill(0);
+                    }
+                    _ => file.truncate((at + below(100)).clamp(20, file.len())),
+                }
+                starts.retain(|&s| s < file.len());
+                if starts.is_empty() {
+                    break;
+                }
+            }
+            if below(2) == 0 {
+                file.resize(file.len() + below(200), 0);
+            }
+            let want = naive_data_end(&file);
+            let got = LogFile::from_bytes(&file, &registry).unwrap().data_end();
+            assert_eq!(got, want, "round {round}: {file:?}");
+            found[want.1.is_some() as usize] += 1;
+        }
+        assert!(found.iter().all(|&n| n > 300), "{found:?}");
+    }
 }

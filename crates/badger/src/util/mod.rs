@@ -9,6 +9,7 @@ pub mod encrypt;
 pub mod file;
 pub mod iterator;
 pub mod keys;
+pub(crate) mod range_crc;
 pub mod value;
 pub mod varint;
 pub mod watermark;

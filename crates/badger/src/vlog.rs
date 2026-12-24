@@ -20,7 +20,7 @@
 //! all-versions iteration can) fails.
 //!
 //! A file with a corrupt entry is not deleted: GC fails instead (Go drops the
-//! entries after the corrupt one).
+//! entries after the corrupt one). Nor is it cut there when the DB is opened.
 //!
 //! Differences from Go: each file sits behind an `RwLock` that the writer
 //! takes for every append (Go appends without it, guarded by the write
@@ -42,7 +42,7 @@ use crate::discard::DiscardStats;
 use crate::error::{Error, Result, ResultExt};
 use crate::iterator::is_deleted_or_expired;
 use crate::key_registry::KeyRegistry;
-use crate::log_file::{LogFile, VLOG_HEADER_SIZE};
+use crate::log_file::{CRC_SIZE, LogFile, VLOG_HEADER_SIZE};
 use crate::metrics;
 use crate::options::Options;
 use crate::structs::{BIT_FIN_TXN, BIT_TXN, BIT_VALUE_POINTER, Entry, Header, ValuePointer};
@@ -174,12 +174,19 @@ impl ValueLog {
         }
 
         // Cut the newest file after its last complete entry (a crash may have
-        // left a partial one), then always start a new file.
+        // left a partial one), then always start a new file. (Go cuts it at the
+        // first corrupt entry, and loses the ones after that.)
         {
             let mut last = files[&max_fid].write().unwrap();
-            let end = last
-                .iterate(VLOG_HEADER_SIZE, |_, _| Ok(()))
-                .with_context(|| format!("while iterating over: {}", last.path().display()))?;
+            let (end, damaged) = last.data_end();
+            if let Some(at) = damaged {
+                last.damaged = true;
+                log::error!(
+                    "Value log file {} is damaged at offset {at}. Keeping it, with the entries \
+                     after that.",
+                    last.path().display()
+                );
+            }
             last.truncate(end as u64).with_context(|| {
                 format!(
                     "while truncating last value log file: {}",
@@ -266,7 +273,7 @@ impl ValueLog {
             }
         }
         let lf = lf.read().unwrap();
-        self.read_from(&lf, vp, f)
+        self.read_from(&lf, vp, self.verify_value_checksum, f)
     }
 
     /// Reads the value `vp` points at in `lf`, a file the caller holds.
@@ -274,9 +281,10 @@ impl ValueLog {
         &self,
         lf: &LogFile,
         vp: ValuePointer,
+        verify_checksum: bool,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R> {
-        let res = read_value(lf, vp, self.verify_value_checksum, f);
+        let res = read_value(lf, vp, verify_checksum || lf.damaged, f);
         metrics::add(self.metrics_enabled, metrics::VLOG_READS, 1);
         if res.is_ok() {
             metrics::add(
@@ -582,6 +590,12 @@ pub(crate) fn read_value<R>(
         }
     }
     let (h, hlen) = Header::decode(buf)?;
+    // Zeros, for one, would otherwise pass for an empty value.
+    if hlen + h.klen as usize + h.vlen as usize + CRC_SIZE != buf.len() {
+        return Err(Error::corruption(format!(
+            "Invalid read: the entry's header does not fit vp: {vp:?}"
+        )));
+    }
     let kv = &buf[hlen..];
     let kv: Cow<'_, [u8]> = if lf.encryption_enabled() {
         Cow::Owned(lf.decrypt_kv(kv, vp.offset)?)
@@ -727,10 +741,15 @@ fn rewrite(db: &DbInner, fid: u32, lf: &SharedFile) -> Result<()> {
                 {
                     let value = if newest.meta & BIT_VALUE_POINTER != 0 {
                         let nvp = ValuePointer::decode(&newest.value)?;
+                        // Verified, or damage would get a new, valid checksum.
+                        // If this fails, GC passes over the file until the DB
+                        // is opened again.
                         if nvp.fid == fid {
-                            vlog.read_from(&file, nvp, |v| v.to_vec())?
+                            vlog.read_from(&file, nvp, true, |v| v.to_vec())?
                         } else {
-                            vlog.read(nvp, |v| v.to_vec())?
+                            let other = vlog.file(nvp.fid)?;
+                            let other = other.read().unwrap();
+                            vlog.read_from(&other, nvp, true, |v| v.to_vec())?
                         }
                     } else {
                         newest.value.clone()
