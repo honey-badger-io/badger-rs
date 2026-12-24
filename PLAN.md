@@ -463,7 +463,15 @@ Bugs found, all fixed with a regression test (Go has the first three):
 - **A table with a damaged index was left out** when the DB was opened, with
   only a log message (review; Go does this). Its keys were missing, and older
   versions and deleted keys showed. `DB::open` now fails, unless
-  `skip_corrupt_tables` is set.
+  `skip_corrupt_tables` is set, which requires `read_only`: after writes to
+  such a DB, repairing the table could bring back dropped data or keep the DB
+  from opening.
+- **A damaged last key of a table** went unnoticed when it was opened (Go has
+  this too): the key was missing, or the table seemed to overlap the next one.
+  The last block's checksum is now always verified.
+- New WAL and value log files were not synced to their directory, so a power
+  loss could drop them with their synced writes (review; Go has this too,
+  except for the first WAL).
 - A failed `DB::open` left a new WAL behind, and the DB then did not open
   read-only (found with the test for the above; Go has the same order).
 - `drop_prefix` flushes the whole memtable first. Go leaves the prefix out, so
@@ -488,10 +496,6 @@ Still open:
 - Writing to the DB inside an `Item::value` callback can deadlock (review of
   PR #3): the callback holds the read lock of the value's file, and the write
   waits for it if that is the file being written.
-- To decide: opening a table takes its biggest key from the last block, and by
-  default does not verify that block's checksum (as in Go). If that key is
-  damaged, it is missing without an error, and below L0 so may be others.
-  Verifying it would keep the DB from opening for one bad block.
 - To decide: Go's `GetSequence`, `StreamDB`, `DB.Size`, the cache metrics and
   `PrintHistogram` are not ported. Port them or list them as out of scope.
 

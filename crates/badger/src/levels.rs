@@ -159,7 +159,7 @@ impl LevelsController {
                     return Err(e).with_context(|| {
                         format!(
                             "Opening table: {} (Options::skip_corrupt_tables opens the DB \
-                             without its corrupt tables)",
+                             read-only without its corrupt tables)",
                             path.display()
                         )
                     });

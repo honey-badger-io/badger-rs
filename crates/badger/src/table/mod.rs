@@ -247,8 +247,13 @@ impl Table {
             .with_context(|| format!("failed to read index of {}", t.filename()))?;
         t.smallest = t.block_key(0)?;
         t.biggest = {
+            // Always verified: with a wrong biggest key, keys would be missing
+            // without an error, or the table would overlap the next one.
+            let last = t
+                .verified_block(t.cheap.offsets_len - 1)
+                .with_context(|| format!("failed to read the last block of {}", t.filename()))?;
             let mut bi = BlockIterator::default();
-            bi.set_block(t.block(t.cheap.offsets_len - 1, false)?);
+            bi.set_block(last);
             bi.seek_to_last();
             let problem = match &bi.err {
                 None => None,

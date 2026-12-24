@@ -147,14 +147,17 @@ pub struct Options {
     /// When reads verify block checksums. Compaction always does.
     pub checksum_verification_mode: ChecksumVerificationMode,
     /// Open the DB without the tables that are too damaged to open, instead of
-    /// failing. Not in Go, which does this for tables that fail a checksum.
+    /// failing. Requires `read_only`. Not in Go, which always goes on without
+    /// tables that fail a checksum.
     ///
     /// This is for saving what is left, e.g. with a backup into a new DB. The
     /// keys of a skipped table are missing, or show older versions, and keys it
-    /// deleted can be back. Use it with `read_only` if possible: otherwise
-    /// compactions and value log GC take what the table refers to for garbage.
-    /// Its file is kept, and the DB does not open without this option until
-    /// the file is repaired.
+    /// deleted can be back. (Writing to such a DB would make this permanent, and
+    /// could keep it from opening with the table repaired.)
+    ///
+    /// After a crash, a read-only open can fail with [`Error::TruncateNeeded`].
+    /// Then open the DB normally once: that fails too, but repairs its logs.
+    /// Missing table files are not skipped.
     pub skip_corrupt_tables: bool,
     /// Check transactions for conflicts. Off is faster.
     pub detect_conflicts: bool,
@@ -291,7 +294,7 @@ with_methods! {
     with_encryption_key_rotation_duration => encryption_key_rotation_duration: Duration;
     with_bypass_lock_guard => bypass_lock_guard: bool;
     with_checksum_verification_mode => checksum_verification_mode: ChecksumVerificationMode;
-    /// Dangerous: see [`Options::skip_corrupt_tables`].
+    /// Only with `read_only`: see [`Options::skip_corrupt_tables`].
     with_skip_corrupt_tables => skip_corrupt_tables: bool;
     with_detect_conflicts => detect_conflicts: bool;
     with_namespace_offset => namespace_offset: Option<usize>;
@@ -337,6 +340,9 @@ impl Options {
         // their size.
         if !(1 << 20..2 << 30).contains(&self.value_log_file_size) {
             return Err(Error::ValueLogSize);
+        }
+        if self.skip_corrupt_tables && !self.read_only {
+            return invalid("skip_corrupt_tables requires read_only".into());
         }
         if self.read_only {
             self.compact_l0_on_close = false;
