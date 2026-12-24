@@ -148,13 +148,21 @@ impl LevelsController {
                 .context("Error while reading datakey")?;
             match Table::open(&path, topt) {
                 Ok(t) => tables[tm.level as usize].push(t),
-                Err(e) if matches!(e.root(), Error::ChecksumMismatch { .. }) => {
-                    // Go skips tables that fail their checksum.
-                    log::error!("{e}");
-                    log::error!("Ignoring table {}", path.display());
+                Err(e) if matches!(e.root(), Error::Io(_)) => {
+                    return Err(e).with_context(|| format!("Opening table: {}", path.display()));
+                }
+                // Go always goes on without a table that fails its checksum.
+                Err(e) if opt.skip_corrupt_tables => {
+                    log::error!("Ignoring table {}: {e}", path.display());
                 }
                 Err(e) => {
-                    return Err(e).with_context(|| format!("Opening table: {}", path.display()));
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Opening table: {} (Options::skip_corrupt_tables opens the DB \
+                             without its corrupt tables)",
+                            path.display()
+                        )
+                    });
                 }
             }
         }

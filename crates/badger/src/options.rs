@@ -146,6 +146,16 @@ pub struct Options {
     pub bypass_lock_guard: bool,
     /// When reads verify block checksums. Compaction always does.
     pub checksum_verification_mode: ChecksumVerificationMode,
+    /// Open the DB without the tables that are too damaged to open, instead of
+    /// failing. Not in Go, which does this for tables that fail a checksum.
+    ///
+    /// This is for saving what is left, e.g. with a backup into a new DB. The
+    /// keys of a skipped table are missing, or show older versions, and keys it
+    /// deleted can be back. Use it with `read_only` if possible: otherwise
+    /// compactions and value log GC take what the table refers to for garbage.
+    /// Its file is kept, and the DB does not open without this option until
+    /// the file is repaired.
+    pub skip_corrupt_tables: bool,
     /// Check transactions for conflicts. Off is faster.
     pub detect_conflicts: bool,
     /// Offset in each key of an 8-byte namespace, if keys have one.
@@ -206,6 +216,7 @@ impl Options {
             lmax_compaction: false,
             bypass_lock_guard: false,
             checksum_verification_mode: ChecksumVerificationMode::NoVerification,
+            skip_corrupt_tables: false,
             external_magic_version: 0,
             managed_txns: false,
         }
@@ -280,6 +291,8 @@ with_methods! {
     with_encryption_key_rotation_duration => encryption_key_rotation_duration: Duration;
     with_bypass_lock_guard => bypass_lock_guard: bool;
     with_checksum_verification_mode => checksum_verification_mode: ChecksumVerificationMode;
+    /// Dangerous: see [`Options::skip_corrupt_tables`].
+    with_skip_corrupt_tables => skip_corrupt_tables: bool;
     with_detect_conflicts => detect_conflicts: bool;
     with_namespace_offset => namespace_offset: Option<usize>;
     with_external_magic => external_magic_version: u16;
