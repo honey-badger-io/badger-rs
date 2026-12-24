@@ -31,10 +31,14 @@ use std::sync::Arc;
 use crate::error::{Error, Result, ResultExt};
 use crate::key_registry::KeyRegistry;
 use crate::pb;
-use crate::structs::{BIT_FIN_TXN, BIT_TXN, Entry, Header, ValuePointer};
+use crate::structs::{
+    BIT_DELETE, BIT_DISCARD_EARLIER_VERSIONS, BIT_FIN_TXN, BIT_MERGE_ENTRY, BIT_TXN,
+    BIT_VALUE_POINTER, Entry, Header, ValuePointer,
+};
 use crate::util::MmapFile;
 use crate::util::encrypt::{BLOCK_SIZE, xor_block_alloc, xor_block_stream};
 use crate::util::keys::{TS_SIZE, parse_ts};
+use crate::util::range_crc::RangeCrc;
 use crate::util::varint::MAX_VARINT_LEN64;
 
 /// Size of the file header: key id (8) and base IV (12). Go's `vlogHeaderSize`.
@@ -412,6 +416,44 @@ impl LogFile {
         Ok(valid_end)
     }
 
+    /// Where the entries of a value log file end, and the offset of the first
+    /// damaged part before that, if any. What follows the end is empty, or an
+    /// entry that a crash left unfinished.
+    ///
+    /// Unlike [`LogFile::iterate`], this goes on after a damaged entry: it
+    /// looks for the next valid one at every offset.
+    pub fn data_end(&self) -> (u32, Option<u32>) {
+        let data = &self.mmap.data()[..self.size as usize];
+        let mut end = VLOG_HEADER_SIZE as usize;
+        let mut damaged = None;
+        let skip_valid = |end: &mut usize| {
+            while let Some((kv_end, crc)) = data.get(*end..).and_then(entry_bounds)
+                && crc == crc32c::crc32c(&data[*end..*end + kv_end])
+            {
+                *end += kv_end + CRC_SIZE;
+            }
+        };
+        skip_valid(&mut end);
+        let written = written_len(data);
+        if end < written {
+            // An entry's last bytes may be zeros.
+            let data = &data[..(written + CRC_SIZE).min(data.len())];
+            let crcs = RangeCrc::new(data);
+            while let Some(next) = (end + 1..written).find(|&at| {
+                const META: u8 =
+                    BIT_DELETE | BIT_VALUE_POINTER | BIT_DISCARD_EARLIER_VERSIONS | BIT_MERGE_ENTRY;
+                data[at] & !META == 0
+                    && entry_bounds(&data[at..])
+                        .is_some_and(|(kv_end, crc)| crc == crcs.crc(at, at + kv_end))
+            }) {
+                damaged.get_or_insert(end as u32);
+                end = next;
+                skip_valid(&mut end);
+            }
+        }
+        (end as u32, damaged)
+    }
+
     /// Reads and checks the entry at `offset` (Go's `safeRead.Entry`).
     /// `Ok(None)` means the end of the valid log: end of file, a truncated
     /// entry, a key of an impossible length or a CRC mismatch. A malformed varint is an
@@ -442,6 +484,32 @@ impl LogFile {
         };
         Ok(Some(entry_from(h, hlen, offset, kv)))
     }
+}
+
+/// For the entry at the start of `buf`: the length of what its CRC covers, and
+/// that CRC, not checked. `None` if there cannot be an entry.
+fn entry_bounds(buf: &[u8]) -> Option<(usize, u32)> {
+    let (h, hlen) = read_header(buf).ok()??;
+    if !KEY_LEN.contains(&h.klen) {
+        return None;
+    }
+    let kv_end = hlen + h.klen as usize + h.vlen as usize;
+    let crc = buf.get(kv_end..kv_end + CRC_SIZE)?;
+    Some((kv_end, u32::from_be_bytes(crc.try_into().unwrap())))
+}
+
+/// The length of `data` without the zeros at its end.
+fn written_len(data: &[u8]) -> usize {
+    // Files are preallocated, so there can be gigabytes of them.
+    static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
+    let mut len = data.len();
+    for chunk in data.rchunks(ZEROS.len()) {
+        if *chunk != ZEROS[..chunk.len()] {
+            return len - chunk.iter().rev().take_while(|&&b| b == 0).count();
+        }
+        len -= chunk.len();
+    }
+    0
 }
 
 fn entry_from(h: Header, hlen: usize, offset: u32, mut kv: Vec<u8>) -> Entry {

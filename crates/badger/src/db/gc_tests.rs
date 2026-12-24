@@ -870,3 +870,91 @@ fn drop_prefix_keeps_a_bottom_table_of_a_shorter_key() {
     assert_eq!(num_keys(&db), 2);
     db.close().unwrap();
 }
+
+/// Opening the DB cuts off what a crash left at the end of the newest value
+/// log file, but not the entries after a damaged one.
+#[test]
+fn open_keeps_values_after_a_corrupt_entry() {
+    const N: u64 = 12;
+    // Sizes around the steps of `RangeCrc`; one is bigger than all others.
+    let value = |i: u64| big_value(i)[..[1500, 5000, 32 << 10][i as usize % 3]].to_vec();
+    // What it does to the file, given the offsets of the entries (and the
+    // end), and the values it damages.
+    type Damage = fn(&mut Vec<u8>, &[usize]);
+    let damages: [(&str, &[u64], Damage); 9] = [
+        ("value", &[2], |b, at| b[at[2] + 1000] ^= 1),
+        ("key length", &[2], |b, at| b[at[2] + 2] ^= 0x41),
+        // Longer than the file.
+        ("value length", &[2], |b, at| {
+            b[at[2] + 3..at[2] + 6].fill(0xff)
+        }),
+        ("overflowing length", &[2], |b, at| {
+            b[at[2] + 2..at[2] + 40].fill(0xff)
+        }),
+        ("checksum", &[2], |b, at| b[at[3] - 1] ^= 1),
+        ("hole", &[2], |b, at| b[at[2]..at[3]].fill(0)),
+        ("neighbours", &[2, 3], |b, at| {
+            b[at[2] + 1000] ^= 1;
+            b[at[3] + 1000] ^= 1;
+        }),
+        ("two places", &[2, 7], |b, at| {
+            b[at[2] + 1000] ^= 1;
+            b[at[7] + 1000] ^= 1;
+        }),
+        ("unfinished", &[], |b, at| {
+            // Part of an entry, then the preallocated rest of the file.
+            let part = b[at[2]..at[3] - 100].to_vec();
+            b.extend(part);
+            b.resize(b.len() + 100_000, 0);
+        }),
+    ];
+    for encrypted in [false, true] {
+        for (what, lost, damage) in damages {
+            let what = format!("{what}, encrypted {encrypted}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut opt = gc_options(dir.path());
+            if encrypted {
+                opt = opt
+                    .with_encryption_key(vec![7; 16])
+                    .with_index_cache_size(1 << 20);
+            }
+            let db = DB::open(opt.clone()).unwrap();
+            for i in 0..N {
+                db.update(|txn| txn.set(key(i), value(i))).unwrap();
+            }
+            let pointers: Vec<_> = (0..N)
+                .map(|i| {
+                    let txn = db.new_transaction(false);
+                    ValuePointer::decode(&txn.get(&key(i)).unwrap().vptr).unwrap()
+                })
+                .collect();
+            let fid = pointers[0].fid;
+            assert!(pointers.iter().all(|vp| vp.fid == fid));
+            let at: Vec<_> = pointers.iter().map(|vp| vp.offset as usize).collect();
+            let path = crate::vlog::vlog_file_path(dir.path(), fid);
+            db.close().unwrap();
+            let good = fs::read(&path).unwrap();
+            let mut bytes = good.clone();
+            damage(&mut bytes, &at);
+            fs::write(&path, &bytes).unwrap();
+
+            for _ in 0..2 {
+                let db = DB::open(opt.clone().with_verify_value_checksum(true)).unwrap();
+                for i in 0..N {
+                    let got = get(&db, &key(i));
+                    if lost.contains(&i) {
+                        assert!(got.is_err(), "{what}: {i}");
+                    } else {
+                        assert!(got.unwrap() == value(i), "{what}: {i}");
+                    }
+                }
+                db.close().unwrap();
+                assert_eq!(fs::read(&path).unwrap().len(), good.len(), "{what}");
+            }
+            let db = DB::open(opt).unwrap();
+            let gc = crate::vlog::rewrite_for_test(&db.inner, fid);
+            assert_eq!(gc.is_err(), !lost.is_empty(), "{what}: {gc:?}");
+            db.close().unwrap();
+        }
+    }
+}

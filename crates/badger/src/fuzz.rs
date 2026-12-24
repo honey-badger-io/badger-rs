@@ -182,7 +182,9 @@ pub fn vlog(data: &[u8]) {
     });
     if let Ok(end) = end {
         assert!(end <= lf.size().max(VLOG_HEADER_SIZE), "end past the file");
+        assert!(lf.data_end().0 >= end, "valid entries would be cut off");
     }
+    assert!(lf.data_end().0 <= lf.size().max(VLOG_HEADER_SIZE));
     if let Some((_, tail)) = file.split_last_chunk::<12>() {
         let mut vp = ValuePointer::decode(tail).unwrap();
         for _ in 0..2 {

@@ -20,7 +20,7 @@
 //! all-versions iteration can) fails.
 //!
 //! A file with a corrupt entry is not deleted: GC fails instead (Go drops the
-//! entries after the corrupt one).
+//! entries after the corrupt one). Nor is it cut there when the DB is opened.
 //!
 //! Differences from Go: each file sits behind an `RwLock` that the writer
 //! takes for every append (Go appends without it, guarded by the write
@@ -174,12 +174,18 @@ impl ValueLog {
         }
 
         // Cut the newest file after its last complete entry (a crash may have
-        // left a partial one), then always start a new file.
+        // left a partial one), then always start a new file. (Go cuts it at the
+        // first corrupt entry, and loses the ones after that.)
         {
             let mut last = files[&max_fid].write().unwrap();
-            let end = last
-                .iterate(VLOG_HEADER_SIZE, |_, _| Ok(()))
-                .with_context(|| format!("while iterating over: {}", last.path().display()))?;
+            let (end, damaged) = last.data_end();
+            if let Some(at) = damaged {
+                log::error!(
+                    "Value log file {} is damaged at offset {at}. Keeping it, with the entries \
+                     after that.",
+                    last.path().display()
+                );
+            }
             last.truncate(end as u64).with_context(|| {
                 format!(
                     "while truncating last value log file: {}",

@@ -474,6 +474,10 @@ Bugs found, all fixed with a regression test (Go has the first three):
   except for the first WAL).
 - A failed `DB::open` left a new WAL behind, and the DB then did not open
   read-only (found with the test for the above; Go has the same order).
+- **Opening the DB cut off good values** (review of PR #3; Go does this too): a
+  corrupt entry in the newest value log file passed for a partial write, and
+  the file was cut there. `LogFile::data_end` now looks for valid entries after
+  it, and cuts only what follows the last one.
 - `drop_prefix` flushes the whole memtable first. Go leaves the prefix out, so
   if the drop then fails, older versions are visible again.
 
@@ -490,9 +494,9 @@ Still open:
 - Running the benchmarks for both sides on an idle machine and writing the
   results to `crates/badger/benches/README.md` (so far only smoke-tested),
   then a profiling pass if time allows.
-- A corrupt entry in the newest value log file passes for a partial write when
-  the DB is opened: the file is cut there, and the values after it are lost
-  (review of PR #3; Go does this too).
+- A corrupt entry in a memtable's WAL passes for a partial write when the DB is
+  opened after a crash: the committed entries after it are lost, without an
+  error (Go does this too). WALs are gone after a clean close.
 - Writing to the DB inside an `Item::value` callback can deadlock (review of
   PR #3): the callback holds the read lock of the value's file, and the write
   waits for it if that is the file being written.
