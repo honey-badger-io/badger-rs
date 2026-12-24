@@ -938,8 +938,9 @@ fn open_keeps_values_after_a_corrupt_entry() {
             damage(&mut bytes, &at);
             fs::write(&path, &bytes).unwrap();
 
-            for _ in 0..2 {
-                let db = DB::open(opt.clone().with_verify_value_checksum(true)).unwrap();
+            // Reads from a file found to be damaged are verified in any case.
+            for verify in [false, true] {
+                let db = DB::open(opt.clone().with_verify_value_checksum(verify)).unwrap();
                 for i in 0..N {
                     let got = get(&db, &key(i));
                     if lost.contains(&i) {
@@ -956,5 +957,62 @@ fn open_keeps_values_after_a_corrupt_entry() {
             assert_eq!(gc.is_err(), !lost.is_empty(), "{what}: {gc:?}");
             db.close().unwrap();
         }
+    }
+}
+
+/// GC also writes the newest version of a key again, from any file. If that is
+/// damaged, GC must not give it a new, valid checksum.
+#[test]
+fn gc_does_not_copy_damaged_values() {
+    for (hole, same_file) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("hole {hole}, same file {same_file}");
+        let dir = tempfile::tempdir().unwrap();
+        let opt = gc_options(dir.path()).with_num_versions_to_keep(5);
+        let mut db = DB::open(opt.clone()).unwrap();
+        let pointer = |db: &DB| {
+            let txn = db.new_transaction(false);
+            ValuePointer::decode(&txn.get(b"k").unwrap().vptr).unwrap()
+        };
+        db.update(|txn| txn.set(b"k", vec![1; 5000])).unwrap();
+        let old = pointer(&db);
+        // Makes GC write back what it has so far before it gets to the damage.
+        db.update(|txn| txn.set(b"m", vec![3; 5000])).unwrap();
+        if !same_file {
+            db.close().unwrap();
+            db = DB::open(opt.clone()).unwrap();
+        }
+        db.update(|txn| txn.set(b"k", vec![2; 5000])).unwrap();
+        let new = pointer(&db);
+        assert_eq!(old.fid == new.fid, same_file);
+        db.close().unwrap();
+        // Another file, so that the damaged one is not the newest.
+        DB::open(opt.clone()).unwrap().close().unwrap();
+
+        let path = crate::vlog::vlog_file_path(dir.path(), new.fid);
+        let mut bytes = fs::read(&path).unwrap();
+        let at = new.offset as usize;
+        if hole {
+            bytes[at..at + new.len as usize].fill(0);
+        } else {
+            bytes[at + 1000] ^= 1;
+        }
+        fs::write(&path, bytes).unwrap();
+
+        let db = DB::open(opt.clone()).unwrap();
+        // By default only lengths are checked.
+        assert_eq!(get(&db, b"k").is_err(), hole, "{what}");
+        let err = crate::vlog::rewrite_for_test(&db.inner, old.fid).unwrap_err();
+        assert!(
+            matches!(
+                err.root(),
+                Error::ChecksumMismatch { .. } | Error::Corruption(_)
+            ),
+            "{what}: {err}"
+        );
+        db.close().unwrap();
+        let db = DB::open(opt.with_verify_value_checksum(true)).unwrap();
+        assert_eq!(pointer(&db).offset, new.offset, "{what}");
+        assert!(get(&db, b"k").is_err(), "{what}");
+        db.close().unwrap();
     }
 }

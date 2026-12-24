@@ -477,7 +477,11 @@ Bugs found, all fixed with a regression test (Go has the first three):
 - **Opening the DB cut off good values** (review of PR #3; Go does this too): a
   corrupt entry in the newest value log file passed for a partial write, and
   the file was cut there. `LogFile::data_end` now looks for valid entries after
-  it, and cuts only what follows the last one.
+  it, and cuts only what follows the last one. Reads from such a file are
+  always verified.
+- **GC gave damaged values a valid checksum** (review of PR #6): it
+  writes the newest version of a key again, and read it unverified. A value
+  whose entry was zeroed also read as an empty one.
 - `drop_prefix` flushes the whole memtable first. Go leaves the prefix out, so
   if the drop then fails, older versions are visible again.
 
