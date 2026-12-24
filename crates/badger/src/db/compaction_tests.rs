@@ -1380,6 +1380,121 @@ fn compaction_keeps_deletes_of_keys_in_upper_levels() {
     }
 }
 
+/// A table that cannot be opened fails `DB::open`, unless it is to be skipped:
+/// without it, old values and deleted keys would show.
+#[test]
+fn open_with_a_corrupt_table() {
+    type Damage = fn(&mut Vec<u8>);
+    let damages: [(&str, Damage); 5] = [
+        // The index ends right before its length, checksum and the checksum's
+        // length.
+        ("index", |b| {
+            let be = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+            let sum = b.len() - 4 - be(b, b.len() - 4) as usize;
+            let index = sum - 4 - be(b, sum - 4) as usize;
+            b[index + 10] ^= 1;
+        }),
+        ("footer", |b| {
+            b.iter_mut().rev().take(4).for_each(|x| *x = 0xff)
+        }),
+        // The block starts with "a". Its last key is "b".
+        ("last key", |b| {
+            let at = b.iter().position(|&x| x == b'b').unwrap();
+            b[at] = b'z';
+        }),
+        ("cut", |b| b.truncate(b.len() / 2)),
+        ("empty", |b| b.clear()),
+    ];
+    for (what, damage) in damages {
+        let dir = tempfile::tempdir().unwrap();
+        let opt = opts(dir.path()).with_compression(CompressionType::None);
+        write_l0(
+            opt.clone(),
+            &[("a", "old"), ("b", "old"), ("c", "old")],
+            &[],
+        );
+        write_l0(opt.clone(), &[("a", "new")], &["b"]);
+        let path = &sst_files(dir.path())[1];
+        let good = std::fs::read(path).unwrap();
+        let mut bad = good.clone();
+        damage(&mut bad);
+        std::fs::write(path, &bad).unwrap();
+
+        for read_only in [false, true] {
+            let err = DB::open(opt.clone().with_read_only(read_only)).err();
+            let err = err.unwrap_or_else(|| panic!("{what}: opened")).to_string();
+            assert!(err.contains("skip_corrupt_tables"), "{what}: {err}");
+            assert!(err.contains("000002.sst"), "{what}: {err}");
+        }
+        let skip = opt.clone().with_skip_corrupt_tables(true);
+        let err = DB::open(skip.clone()).err().unwrap();
+        assert!(matches!(err, Error::InvalidOptions(_)), "{what}: {err}");
+        let db = DB::open(skip.with_read_only(true)).unwrap();
+        for k in ["a", "b", "c"] {
+            assert_eq!(get5(&db, k).as_deref(), Some("old"), "{what}: {k}");
+        }
+        db.close().unwrap();
+        // Skipping kept the file, and did not forget the table.
+        assert_eq!(std::fs::read(path).unwrap(), bad, "{what}");
+        assert!(DB::open(opt.clone()).is_err(), "{what}");
+        std::fs::write(path, good).unwrap();
+        let db = DB::open(opt).unwrap();
+        for (k, v) in [("a", Some("new")), ("b", None), ("c", Some("old"))] {
+            assert_eq!(get5(&db, k).as_deref(), v, "{what}: {k}");
+        }
+        db.close().unwrap();
+    }
+}
+
+/// An I/O error is not corruption: the table may be fine.
+#[cfg(unix)]
+#[test]
+fn unreadable_tables_are_not_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let opt = opts(dir.path());
+    write_l0(opt.clone(), &[("a", "x")], &[]);
+    let path = &sst_files(dir.path())[0];
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(path).is_ok() {
+        return; // root
+    }
+    let opt = opt.with_read_only(true).with_skip_corrupt_tables(true);
+    let err = DB::open(opt).err().unwrap();
+    assert!(matches!(err.root(), Error::Io(_)), "{err}");
+}
+
+/// What the docs of `skip_corrupt_tables` say to do after a crash: a normal
+/// open fails, but repairs the logs, and then a read-only one works.
+#[test]
+fn skip_corrupt_tables_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    write_l0(opts(dir.path()), &[("a", "x")], &[]);
+    let db = DB::open(opts(dir.path())).unwrap();
+    db.update(|txn| txn.set("b", "wal")).unwrap();
+    let crashed = tempfile::tempdir().unwrap();
+    for e in std::fs::read_dir(dir.path()).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), crashed.path().join(e.file_name())).unwrap();
+    }
+    db.close().unwrap();
+    std::fs::write(&sst_files(crashed.path())[0], "bad").unwrap();
+
+    let opt = opts(crashed.path());
+    let skip = opt
+        .clone()
+        .with_read_only(true)
+        .with_skip_corrupt_tables(true);
+    let err = DB::open(skip.clone()).err().unwrap();
+    assert!(matches!(err.root(), Error::TruncateNeeded), "{err}");
+    let err = DB::open(opt).err().unwrap();
+    assert!(err.to_string().contains("skip_corrupt_tables"), "{err}");
+    let db = DB::open(skip).unwrap();
+    assert_eq!(get5(&db, "a"), None);
+    assert_eq!(get5(&db, "b").as_deref(), Some("wal"));
+    db.close().unwrap();
+}
+
 /// L0 tables that do not overlap a corrupt one go down past it.
 #[test]
 fn l0_tables_beside_a_corrupt_one_go_down() {
@@ -1859,12 +1974,12 @@ mod damage {
                         std::fs::write(f, bad).unwrap();
                         undo = Some((f, good));
                     }
-                    // Damage to the index, or to the last block, shows when the
-                    // DB is opened: that fails, or leaves out the table, as in
-                    // Go. This test is about the other blocks.
+                    // With damage to the index, or to the last block, the DB
+                    // may not open. This test is about the other blocks.
                     let opened = DB::open(options(dir.path()));
                     db = match (opened, undo) {
-                        (Ok(db), Some(_)) if db.tables().len() == files.len() => {
+                        (Ok(db), Some(_)) => {
+                            assert_eq!(db.tables().len(), files.len(), "{what}");
                             damaged = true;
                             db
                         }

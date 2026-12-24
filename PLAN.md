@@ -460,6 +460,20 @@ Bugs found, all fixed with a regression test (Go has the first three):
   down before older versions of its key. Compaction only looked at lower
   levels before dropping it. It now keeps a delete if a table outside the
   compaction, from L0 down, may hold the key (key range and bloom filter).
+- **A table with a damaged index was left out** when the DB was opened, with
+  only a log message (review; Go does this). Its keys were missing, and older
+  versions and deleted keys showed. `DB::open` now fails, unless
+  `skip_corrupt_tables` is set, which requires `read_only`: after writes to
+  such a DB, repairing the table could bring back dropped data or keep the DB
+  from opening.
+- **A damaged last key of a table** went unnoticed when it was opened (Go has
+  this too): the key was missing, or the table seemed to overlap the next one.
+  The last block's checksum is now always verified.
+- New WAL and value log files were not synced to their directory, so a power
+  loss could drop them with their synced writes (review; Go has this too,
+  except for the first WAL).
+- A failed `DB::open` left a new WAL behind, and the DB then did not open
+  read-only (found with the test for the above; Go has the same order).
 - `drop_prefix` flushes the whole memtable first. Go leaves the prefix out, so
   if the drop then fails, older versions are visible again.
 
@@ -476,9 +490,12 @@ Still open:
 - Running the benchmarks for both sides on an idle machine and writing the
   results to `crates/badger/benches/README.md` (so far only smoke-tested),
   then a profiling pass if time allows.
-- A table whose index fails its checksum is left out when the DB is opened,
-  with only a log message (as in Go). Its keys are missing, and older versions
-  or deleted keys can show.
+- A corrupt entry in the newest value log file passes for a partial write when
+  the DB is opened: the file is cut there, and the values after it are lost
+  (review of PR #3; Go does this too).
+- Writing to the DB inside an `Item::value` callback can deadlock (review of
+  PR #3): the callback holds the read lock of the value's file, and the write
+  waits for it if that is the file being written.
 - To decide: Go's `GetSequence`, `StreamDB`, `DB.Size`, the cache metrics and
   `PrintHistogram` are not ported. Port them or list them as out of scope.
 

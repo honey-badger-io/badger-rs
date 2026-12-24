@@ -11,6 +11,8 @@ use crate::error::{Error, Result, ResultExt};
 /// Fsyncs a directory, so that file creations, renames and deletions in it are
 /// durable. A no-op on Windows, where directories cannot be opened.
 pub fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    DIR_SYNCS.set(DIR_SYNCS.get() + 1);
     #[cfg(unix)]
     {
         File::open(dir)
@@ -22,6 +24,12 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
         let _ = dir;
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`sync_dir`] by this thread.
+    static DIR_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 enum Map {
@@ -69,7 +77,9 @@ impl MmapFile {
         }
         let map = Self::map(&file, read_only)
             .with_context(|| format!("while mmapping {} with size: {size}", path.display()))?;
-        if size == 0
+        // Otherwise a crash can lose the file, with writes that were synced to
+        // it. (Go means to do this, but misses files it has just extended.)
+        if (new || size == 0)
             && let Some(dir) = path.parent()
         {
             sync_dir(dir)?;
@@ -203,5 +213,23 @@ impl MmapFile {
                 .with_context(|| format!("while truncate file: {}", path.display()))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_files_are_synced_to_their_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let open = || {
+            let before = DIR_SYNCS.get();
+            let (_, new) = MmapFile::open(&path, true, false, 100).unwrap();
+            (new, DIR_SYNCS.get() - before)
+        };
+        assert_eq!(open(), (true, 1));
+        assert_eq!(open(), (false, 0));
     }
 }

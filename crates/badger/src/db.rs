@@ -148,12 +148,6 @@ impl DB {
             imm: imm.into_iter().map(Arc::new).collect(),
             next_mem_fid,
         };
-        if !opt.read_only {
-            let mt = MemTable::create(&opt, &registry, mem.next_mem_fid)
-                .context("cannot create memtable")?;
-            mem.next_mem_fid += 1;
-            mem.mt = Some(Arc::new(mt));
-        }
 
         let table_opts = base_table_options(&opt, block_cache, index_cache);
         let lc = LevelsController::open(&opt, &manifest, &registry, &table_opts)?;
@@ -168,6 +162,14 @@ impl DB {
             .max()
             .unwrap_or(0);
         let vlog = ValueLog::open(&opt, Arc::clone(&registry)).context("During db.vlog.open")?;
+        // Last, unlike Go: if opening fails, the new WAL would be left behind,
+        // and with it the DB does not open read-only.
+        if !opt.read_only {
+            let mt = MemTable::create(&opt, &registry, mem.next_mem_fid)
+                .context("cannot create memtable")?;
+            mem.next_mem_fid += 1;
+            mem.mt = Some(Arc::new(mt));
+        }
 
         let (write_tx, write_rx) = crossbeam_channel::bounded(WRITE_CH_CAPACITY);
         let (flush_tx, flush_rx) = crossbeam_channel::bounded(opt.num_memtables.max(1));

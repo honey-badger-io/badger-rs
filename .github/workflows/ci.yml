@@ -14,7 +14,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os:
+          - ubuntu-latest
+          # Off: GitHub often has no free macOS runner. The job then waits for 15
+          # minutes and is cancelled without running, which fails the whole run.
+          # Until it is back, run the tests on a Mac before merging.
+          # - macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
