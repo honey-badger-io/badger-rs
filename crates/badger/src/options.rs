@@ -159,6 +159,19 @@ pub struct Options {
     /// Then open the DB normally once: that fails too, but repairs its logs.
     /// Missing table files are not skipped.
     pub skip_corrupt_tables: bool,
+    /// If the write-ahead log of a memtable is damaged, cut it there and lose
+    /// the writes after that, instead of failing to open the DB. Not in Go,
+    /// which always does this, without an error.
+    ///
+    /// The DB is then as it was before the first damaged write, except that
+    /// later write-ahead logs, if any, are still replayed. The cut is
+    /// permanent, so copy the DB first if the writes matter.
+    ///
+    /// A power loss can also cause such damage, since the system may write
+    /// later parts of the log to disk before earlier ones. That only affects
+    /// writes that were not synced (see [`Options::sync_writes`]). A crash of
+    /// the process alone does not cause it.
+    pub truncate_corrupt_wal: bool,
     /// Check transactions for conflicts. Off is faster.
     pub detect_conflicts: bool,
     /// Offset in each key of an 8-byte namespace, if keys have one.
@@ -220,6 +233,7 @@ impl Options {
             bypass_lock_guard: false,
             checksum_verification_mode: ChecksumVerificationMode::NoVerification,
             skip_corrupt_tables: false,
+            truncate_corrupt_wal: false,
             external_magic_version: 0,
             managed_txns: false,
         }
@@ -296,6 +310,8 @@ with_methods! {
     with_checksum_verification_mode => checksum_verification_mode: ChecksumVerificationMode;
     /// Only with `read_only`: see [`Options::skip_corrupt_tables`].
     with_skip_corrupt_tables => skip_corrupt_tables: bool;
+    /// Loses writes: see [`Options::truncate_corrupt_wal`].
+    with_truncate_corrupt_wal => truncate_corrupt_wal: bool;
     with_detect_conflicts => detect_conflicts: bool;
     with_namespace_offset => namespace_offset: Option<usize>;
     with_external_magic => external_magic_version: u16;

@@ -6,6 +6,11 @@
 //! and truncated after its last complete entry or transaction. A WAL is
 //! deleted once its memtable has been flushed to L0.
 //!
+//! If committed entries follow the place where replay stops, the WAL is
+//! damaged. Opening it then fails and leaves the file alone, unless
+//! [`Options::truncate_corrupt_wal`] is set. (Go always cuts it there, and
+//! silently loses those entries.)
+//!
 //! Differences from Go:
 //! - `put` takes `&self`: the WAL sits behind a mutex (only the single DB
 //!   writer takes it) so a memtable can be shared as `Arc<MemTable>` with
@@ -109,8 +114,7 @@ impl MemTable {
             buf: Vec::new(),
         }));
         if !new {
-            mt.replay(opt.read_only)
-                .context("while updating skiplist")?;
+            mt.replay(opt).context("while updating skiplist")?;
         }
         Ok((mt, new))
     }
@@ -132,7 +136,7 @@ impl MemTable {
 
     /// Replays the WAL into the skiplist and truncates it after the last
     /// complete entry (Go's `UpdateSkipList`).
-    fn replay(&self, read_only: bool) -> Result<()> {
+    fn replay(&self, opt: &Options) -> Result<()> {
         let Some(wal) = &self.wal else { return Ok(()) };
         let mut wal = wal.lock().unwrap();
         let lf = wal.file();
@@ -145,7 +149,22 @@ impl MemTable {
                 Ok(())
             })
             .with_context(|| format!("while iterating wal: {}", lf.path().display()))?;
-        if end < lf.size() && read_only {
+        if let Some(at) = lf.committed_after(end) {
+            let msg = format!(
+                "WAL {} is damaged at offset {end}, and there are committed entries after that \
+                 (the first one found is at {at})",
+                lf.path().display()
+            );
+            if !opt.truncate_corrupt_wal {
+                return Err(Error::corruption(format!(
+                    "{msg}. Options::truncate_corrupt_wal opens the DB without them"
+                )));
+            }
+            if !opt.read_only {
+                log::error!("{msg}. Dropping them.");
+            }
+        }
+        if end < lf.size() && opt.read_only {
             return Err(Error::TruncateNeeded)
                 .with_context(|| format!("end offset: {end} < size: {}", lf.size()));
         }
