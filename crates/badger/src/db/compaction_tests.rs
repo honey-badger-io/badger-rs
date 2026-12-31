@@ -1495,6 +1495,57 @@ fn skip_corrupt_tables_after_a_crash() {
     db.close().unwrap();
 }
 
+/// A damaged WAL after a crash: the DB does not open without the commits after
+/// the damage, unless told to.
+#[test]
+fn damaged_wal_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(opts(dir.path())).unwrap();
+    for k in ["a", "b", "c"] {
+        db.update(|txn| txn.set(k, format!("val-{k}"))).unwrap();
+    }
+    let crashed = tempfile::tempdir().unwrap();
+    for e in std::fs::read_dir(dir.path()).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), crashed.path().join(e.file_name())).unwrap();
+    }
+    db.close().unwrap();
+
+    let wal = crate::memtable::mem_file_path(crashed.path(), 1);
+    let good = std::fs::read(&wal).unwrap();
+    let at = good.windows(5).position(|w| w == b"val-b").unwrap();
+    let mut bad = good.clone();
+    bad[at] ^= 1;
+    std::fs::write(&wal, &bad).unwrap();
+    let opt = opts(crashed.path());
+    for _ in 0..2 {
+        let err = DB::open(opt.clone()).err().unwrap();
+        assert!(matches!(err.root(), Error::Corruption(_)), "{err}");
+        assert!(std::fs::read(&wal).unwrap() == bad);
+    }
+    // The failed opens did no harm: with the WAL repaired, all is there.
+    let copy = tempfile::tempdir().unwrap();
+    for e in std::fs::read_dir(crashed.path()).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), copy.path().join(e.file_name())).unwrap();
+    }
+    std::fs::write(crate::memtable::mem_file_path(copy.path(), 1), &good).unwrap();
+    let db = DB::open(opts(copy.path())).unwrap();
+    for k in ["a", "b", "c"] {
+        assert_eq!(get5(&db, k), Some(format!("val-{k}")));
+    }
+    db.close().unwrap();
+
+    let db = DB::open(opt.clone().with_truncate_corrupt_wal(true)).unwrap();
+    assert_eq!(get5(&db, "a").as_deref(), Some("val-a"));
+    assert_eq!((get5(&db, "b"), get5(&db, "c")), (None, None));
+    db.update(|txn| txn.set("d", "new")).unwrap();
+    db.close().unwrap();
+    let db = DB::open(opt).unwrap();
+    assert_eq!(get5(&db, "d").as_deref(), Some("new"));
+    db.close().unwrap();
+}
+
 /// L0 tables that do not overlap a corrupt one go down past it.
 #[test]
 fn l0_tables_beside_a_corrupt_one_go_down() {

@@ -2,7 +2,8 @@
 
 Port of [dgraph-io/badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6) to Rust.
 
-**Status:** Phase 8 in progress (2026-12-17): everything is built; see "Still open" there.
+**Status:** Phase 8 in progress (2026-12-31): everything is built. Next are Phases 8a and 8b
+(a more idiomatic API, optional Tokio support), then what is "Still open" in Phase 8.
 
 ## Decisions
 
@@ -11,8 +12,8 @@ Port of [dgraph-io/badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.
 | Purpose | Learning port: correctness and understanding come first, performance tuning later |
 | Scope | The library's current feature set, in full; the `badger` command-line tool is not ported |
 | On-disk format | **Byte-compatible with Go Badger v4.9.6**: SST, vlog, `.mem` WAL, MANIFEST, KEYREGISTRY, DISCARD |
-| Concurrency | `std::thread` + `crossbeam-channel`, no async runtime |
-| API style | Closure-based, mirroring Go: `db.update(\|txn\| ...)`, `item.value(\|v\| ...)` |
+| Concurrency | `std::thread` + `crossbeam-channel` in the engine, no async runtime there; optional Tokio layer on top (Phase 8b) |
+| API style | Closure-based, mirroring Go: `db.update(\|txn\| ...)`, `item.value(\|v\| ...)`. Phase 8a replaces this with a more idiomatic Rust API |
 | Errors | `Result<T, Error>` everywhere; a `thiserror` enum mirroring `errors.go`; no `y.Check`-style panics |
 | Ref counting | Go `IncrRef`/`DecrRef` → `Arc` + `Drop` (the file is deleted when the last reference drops) |
 | Go reference source | `~/Projects/badger` at tag `v4.9.6` (`git worktree add ../badger-go-v4.9.6 v4.9.6`), or the module cache copy `~/go/pkg/mod/github.com/dgraph-io/badger/v4@v4.9.6` |
@@ -482,6 +483,14 @@ Bugs found, all fixed with a regression test (Go has the first three):
 - **GC gave damaged values a valid checksum** (review of PR #6): it
   writes the newest version of a key again, and read it unverified. A value
   whose entry was zeroed also read as an empty one.
+- **Opening the DB after a crash dropped commits after a corrupt WAL entry**,
+  without an error (Go does this too): the entry passed for a partial write.
+  If committed entries follow it (`LogFile::committed_after`), or a newer WAL
+  has entries, `DB::open` now fails and keeps the file. They are not replayed, since a transaction could
+  be incomplete, or build on a lost one. `truncate_corrupt_wal` cuts the WAL
+  at the damage, as Go does. A power loss can also leave such a WAL, if later
+  pages of unsynced writes reached the disk before earlier ones. With
+  `sync_writes`, those are only commits that had not returned yet.
 - `drop_prefix` flushes the whole memtable first. Go leaves the prefix out, so
   if the drop then fails, older versions are visible again.
 
@@ -498,9 +507,12 @@ Still open:
 - Running the benchmarks for both sides on an idle machine and writing the
   results to `crates/badger/benches/README.md` (so far only smoke-tested),
   then a profiling pass if time allows.
-- A corrupt entry in a memtable's WAL passes for a partial write when the DB is
-  opened after a crash: the committed entries after it are lost, without an
-  error (Go does this too). WALs are gone after a clean close.
+- A corrupt last entry in the newest memtable WAL still passes for a partial
+  write and is cut off, as nothing after it shows that it was complete. So does
+  the end of any WAL if it was replaced by zeros, like the unused rest of it.
+- To decide: with `sync_writes`, sync a transaction before its finish marker is
+  written. A power loss during a commit could then no longer look like damage,
+  at the cost of a second sync per commit.
 - Writing to the DB inside an `Item::value` callback can deadlock (review of
   PR #3): the callback holds the read lock of the value's file, and the write
   waits for it if that is the file being written.
@@ -518,6 +530,31 @@ Still open:
 - Criterion benchmarks compared with Go for interest; a profiling pass if time allows.
 - **Done when:** the `bank` test passes with compaction and GC active, every fuzz target runs
   for an hour without a crash, and the benchmarks run for both Rust and Go.
+
+### Phase 8a: idiomatic API (planned)
+Before the long fuzz runs and the benchmarks of Phase 8, so that they cover the
+final code. The API stays synchronous and the on-disk format does not change.
+
+- `DB` becomes `Db`: cheap to clone, with an explicit `close()`.
+- `Txn`, `Item`, iterators and the like own a handle to the DB instead of
+  borrowing it, so they can move to other threads and tasks.
+- `Item::value` returns `Bytes` instead of taking a callback. This copies values
+  read from the value log, and removes the callback deadlock ("Still open" above).
+- Iterators implement `std::iter::Iterator` over `Result<Item>`; `seek` stays.
+- `Txn::get` returns `Result<Option<Item>>`; `Txn::range` and `Txn::prefix`.
+- **Done when:** all tests, benchmarks and fuzz targets use the new API and pass,
+  including `make compat`.
+
+### Phase 8b: Tokio support (planned)
+Behind a `tokio` cargo feature, as a layer around the engine. The engine keeps its
+threads: page faults on mapped files and compaction block a thread, `async` or not.
+
+- `AsyncDb` with async `view`, `update`, `get`, `backup` and `close`. Reads and
+  transaction closures run on `spawn_blocking`.
+- Commits wait on a `oneshot` channel instead of holding a thread.
+- Subscriptions and range scans as `Stream`s over bounded channels.
+- **Done when:** the bank test also passes through `AsyncDb`, and a build without
+  the feature does not depend on Tokio.
 
 ## Testing strategy
 

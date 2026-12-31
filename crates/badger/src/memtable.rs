@@ -6,6 +6,13 @@
 //! and truncated after its last complete entry or transaction. A WAL is
 //! deleted once its memtable has been flushed to L0.
 //!
+//! If committed entries follow the place where replay stops, the WAL is
+//! damaged. So is one with anything after that place if a newer WAL has
+//! entries, as the writer only goes on to the next WAL after a complete write.
+//! Opening it then fails and leaves the file alone, unless
+//! [`Options::truncate_corrupt_wal`] is set. (Go always cuts it there, and
+//! silently loses those entries.)
+//!
 //! Differences from Go:
 //! - `put` takes `&self`: the WAL sits behind a mutex (only the single DB
 //!   writer takes it) so a memtable can be shared as `Arc<MemTable>` with
@@ -83,6 +90,18 @@ impl MemTable {
         fid: u32,
         create: bool,
     ) -> Result<(MemTable, bool)> {
+        Self::open_wal(opt, registry, fid, create, false)
+    }
+
+    /// [`MemTable::open`]. With `complete`, the WAL was completely written, so
+    /// a partial entry or transaction at its end is damage too.
+    fn open_wal(
+        opt: &Options,
+        registry: &KeyRegistry,
+        fid: u32,
+        create: bool,
+        complete: bool,
+    ) -> Result<(MemTable, bool)> {
         let mut mt = MemTable {
             sl: Arc::new(Skiplist::new(arena_size(opt))),
             wal: None,
@@ -109,7 +128,7 @@ impl MemTable {
             buf: Vec::new(),
         }));
         if !new {
-            mt.replay(opt.read_only)
+            mt.replay(opt, complete)
                 .context("while updating skiplist")?;
         }
         Ok((mt, new))
@@ -132,7 +151,7 @@ impl MemTable {
 
     /// Replays the WAL into the skiplist and truncates it after the last
     /// complete entry (Go's `UpdateSkipList`).
-    fn replay(&self, read_only: bool) -> Result<()> {
+    fn replay(&self, opt: &Options, complete: bool) -> Result<()> {
         let Some(wal) = &self.wal else { return Ok(()) };
         let mut wal = wal.lock().unwrap();
         let lf = wal.file();
@@ -145,7 +164,30 @@ impl MemTable {
                 Ok(())
             })
             .with_context(|| format!("while iterating wal: {}", lf.path().display()))?;
-        if end < lf.size() && read_only {
+        let lost = match lf.committed_after(end) {
+            Some(at) => Some(format!(
+                "there are committed entries after that (the first one found is at {at})"
+            )),
+            None if complete && lf.written_after(end) => {
+                Some("a newer WAL shows that the entries there were complete".into())
+            }
+            None => None,
+        };
+        if let Some(lost) = lost {
+            let msg = format!(
+                "WAL {} is damaged at offset {end}, and {lost}",
+                lf.path().display()
+            );
+            if !opt.truncate_corrupt_wal {
+                return Err(Error::corruption(format!(
+                    "{msg}. Opening the DB for writing with Options::truncate_corrupt_wal drops them"
+                )));
+            }
+            if !opt.read_only {
+                log::error!("{msg}. Dropping them.");
+            }
+        }
+        if end < lf.size() && opt.read_only {
             return Err(Error::TruncateNeeded)
                 .with_context(|| format!("end offset: {end} < size: {}", lf.size()));
         }
@@ -286,9 +328,10 @@ pub fn open_mem_tables(opt: &Options, registry: &KeyRegistry) -> Result<(Vec<Mem
     }
     fids.sort_unstable();
 
-    let mut tables = Vec::new();
-    for &fid in &fids {
-        let (mt, _) = MemTable::open(opt, registry, fid, false)
+    // Newest first: entries in a WAL show that the older ones are complete.
+    let mut tables: Vec<MemTable> = Vec::new();
+    for &fid in fids.iter().rev() {
+        let (mt, _) = MemTable::open_wal(opt, registry, fid, false, !tables.is_empty())
             .with_context(|| format!("while opening fid: {fid}"))?;
         if mt.sl.is_empty() {
             // Fully truncated: nothing to recover.
@@ -299,6 +342,7 @@ pub fn open_mem_tables(opt: &Options, registry: &KeyRegistry) -> Result<(Vec<Mem
         }
         tables.push(mt);
     }
+    tables.reverse();
     let next = fids.last().map_or(0, |&f| f) + 1;
     Ok((tables, next))
 }

@@ -51,6 +51,11 @@ pub(crate) const CRC_SIZE: usize = 4;
 /// anything else as corruption, so the log ends there.
 const KEY_LEN: std::ops::RangeInclusive<u32> = TS_SIZE as u32..=u16::MAX as u32;
 
+/// The meta bits of value log entries. WAL entries can also have `BIT_TXN` or
+/// `BIT_FIN_TXN`.
+const VLOG_META: u8 =
+    BIT_DELETE | BIT_VALUE_POINTER | BIT_DISCARD_EARLIER_VERSIONS | BIT_MERGE_ENTRY;
+
 /// See the module docs.
 pub struct LogFile {
     mmap: MmapFile,
@@ -445,16 +450,10 @@ impl LogFile {
         // zeros too, the entry is missed: a chance of 1 in 2^32.)
         let data = &data[..(written + CRC_SIZE).min(data.len())];
         // From here on, garbage can claim any length, any number of times.
-        let crcs = RangeCrc::new(data);
-        let entry_len = |at: usize| {
-            let (kv_end, crc) = entry_bounds(data.get(at..)?)?;
-            (crc == crcs.crc(at, at + kv_end)).then_some(kv_end + CRC_SIZE)
-        };
-        const META: u8 =
-            BIT_DELETE | BIT_VALUE_POINTER | BIT_DISCARD_EARLIER_VERSIONS | BIT_MERGE_ENTRY;
+        let entry_len = entry_finder(data);
         let mut damaged = None;
         while let Some(next) =
-            (end + 1..written).find(|&at| data[at] & !META == 0 && entry_len(at).is_some())
+            (end + 1..written).find(|&at| data[at] & !VLOG_META == 0 && entry_len(at).is_some())
         {
             damaged.get_or_insert(end as u32);
             end = next;
@@ -465,15 +464,51 @@ impl LogFile {
         (end as u32, damaged)
     }
 
+    /// For a memtable WAL whose replay ended at `end`: the offset of a
+    /// committed entry after that, if there is one. A crash leaves at most a
+    /// transaction without its finish marker and a partial entry there, so
+    /// this means that the WAL is damaged (or that a power loss kept later
+    /// pages of it but not earlier ones).
+    ///
+    /// Committed are finish markers and entries outside of transactions.
+    /// Like [`LogFile::data_end`], this can mistake an encoded entry inside
+    /// the value of an unfinished one for a real one.
+    pub fn committed_after(&self, end: u32) -> Option<u32> {
+        let data = &self.mmap.data()[..self.size as usize];
+        let written = written_len(data);
+        let mut at = end as usize;
+        if at >= written {
+            return None;
+        }
+        // The last CRC may end in zeros, as in `data_end`.
+        let data = &data[..(written + CRC_SIZE).min(data.len())];
+        let entry_len = entry_finder(data);
+        while at < written {
+            let meta = data[at];
+            let known = meta & !(VLOG_META | BIT_TXN | BIT_FIN_TXN) == 0;
+            match known.then(|| entry_len(at)).flatten() {
+                Some(_) if meta & BIT_TXN == 0 => return Some(at as u32),
+                Some(len) => at += len,
+                None => at += 1,
+            }
+        }
+        None
+    }
+
+    /// Whether anything but zeros follows `end`.
+    pub fn written_after(&self, end: u32) -> bool {
+        written_len(&self.mmap.data()[..self.size as usize]) > end as usize
+    }
+
     /// Reads and checks the entry at `offset` (Go's `safeRead.Entry`).
     /// `Ok(None)` means the end of the valid log: end of file, a truncated
-    /// entry, a key of an impossible length or a CRC mismatch. A malformed varint is an
-    /// error, as in Go.
+    /// entry, a malformed header or a CRC mismatch. (In Go, a varint that
+    /// overflows is an error.)
     fn read_entry(&self, data: &[u8], offset: u32) -> Result<Option<Entry>> {
         let Some(buf) = data.get(offset as usize..) else {
             return Ok(None);
         };
-        let Some((h, hlen)) = read_header(buf)? else {
+        let Ok(Some((h, hlen))) = read_header(buf) else {
             return Ok(None);
         };
         if !KEY_LEN.contains(&h.klen) {
@@ -507,6 +542,17 @@ fn entry_bounds(buf: &[u8]) -> Option<(usize, u32)> {
     let kv_end = hlen + h.klen as usize + h.vlen as usize;
     let crc = buf.get(kv_end..kv_end + CRC_SIZE)?;
     Some((kv_end, u32::from_be_bytes(crc.try_into().unwrap())))
+}
+
+/// A function that returns the length of the entry at an offset in `data`, if
+/// there is a valid one. It stays fast when garbage claims to be the start of
+/// huge entries, at any number of offsets.
+fn entry_finder(data: &[u8]) -> impl Fn(usize) -> Option<usize> {
+    let crcs = RangeCrc::new(data);
+    move |at| {
+        let (kv_end, crc) = entry_bounds(data.get(at..)?)?;
+        (crc == crcs.crc(at, at + kv_end)).then_some(kv_end + CRC_SIZE)
+    }
 }
 
 /// The length of `data` without the zeros at its end.

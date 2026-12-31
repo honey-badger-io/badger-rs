@@ -112,9 +112,122 @@ fn incomplete_txn_is_dropped() {
     assert_eq!(fs::metadata(&path).unwrap().len(), complete_end as u64);
 }
 
-/// Damage in the middle of the WAL: replay keeps everything before it.
+/// Damage before committed entries: opening fails and keeps the file, unless
+/// told to cut it there.
 #[test]
-fn corrupt_entry_stops_replay() {
+#[cfg_attr(miri, ignore)] // AES intrinsics
+fn damaged_wal_is_not_cut() {
+    // What it does to the file, given where the transactions start (and the
+    // end). Each has two entries and a finish marker. The third is damaged.
+    type Damage = fn(&mut Vec<u8>, &[usize]);
+    let damages: [(&str, Damage); 7] = [
+        ("value", |b, at| b[at[2] + 20] ^= 1),
+        ("key length", |b, at| b[at[2] + 2] ^= 0x41),
+        ("value length", |b, at| b[at[2] + 3..at[2] + 6].fill(0xff)),
+        ("overflowing length", |b, at| {
+            b[at[2] + 2..at[2] + 20].fill(0xff)
+        }),
+        ("hole", |b, at| b[at[2]..at[3]].fill(0)),
+        ("finish marker", |b, at| b[at[3] - 1] ^= 1),
+        // Only a finish marker is left after the damage.
+        ("up to the last marker", |b, at| {
+            let marker = at[4] - (5 + 19 + 1 + 4);
+            b[at[2]..marker].fill(0)
+        }),
+    ];
+    for encrypted in [false, true] {
+        for (what, damage) in damages {
+            let what = format!("{what}, encrypted {encrypted}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut opt = options(dir.path());
+            if encrypted {
+                opt = opt.with_encryption_key(vec![9; 16]);
+            }
+            let reg = registry(&opt);
+            let mt = MemTable::create(&opt, &reg, 1).unwrap();
+            let mut at = vec![VLOG_HEADER_SIZE as usize];
+            for ts in 1..=4 {
+                put_txn(&mt, ts, &[("a", "some value"), ("b", "another value")]);
+                at.push(mt.wal_write_at().unwrap() as usize);
+            }
+            drop(mt);
+            let path = mem_file_path(dir.path(), 1);
+            let mut bytes = fs::read(&path).unwrap();
+            damage(&mut bytes, &at);
+            fs::write(&path, &bytes).unwrap();
+
+            for read_only in [false, true] {
+                let opt = opt.clone().with_read_only(read_only);
+                let err = open_mem_tables(&opt, &reg).err();
+                let err = err.unwrap_or_else(|| panic!("{what}: opened"));
+                assert!(matches!(err.root(), Error::Corruption(_)), "{what}: {err}");
+                let err = err.to_string();
+                assert!(err.contains("truncate_corrupt_wal"), "{what}: {err}");
+                assert!(err.contains("00001.mem"), "{what}: {err}");
+                assert!(fs::read(&path).unwrap() == bytes, "{what}: changed");
+            }
+
+            let opt = opt.with_truncate_corrupt_wal(true);
+            let ro = opt.clone().with_read_only(true);
+            let err = open_mem_tables(&ro, &reg).err().unwrap();
+            assert!(matches!(err.root(), Error::TruncateNeeded), "{what}: {err}");
+            let (mts, _) = open_mem_tables(&opt, &reg).unwrap();
+            assert_eq!(contents(&mts[0]).len(), 4, "{what}");
+            assert_eq!(mts[0].max_version(), 2, "{what}");
+            drop(mts);
+            assert_eq!(fs::metadata(&path).unwrap().len(), at[2] as u64, "{what}");
+        }
+    }
+}
+
+/// The writer only goes on to the next WAL after a complete write, so a bad
+/// tail is damage in every WAL but the newest one with entries.
+#[test]
+fn damaged_end_of_an_older_wal() {
+    for later_entries in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let opt = options(dir.path());
+        let reg = registry(&opt);
+        let mt = MemTable::create(&opt, &reg, 1).unwrap();
+        put_txn(&mt, 1, &[("a", "1")]);
+        let first_end = mt.wal_write_at().unwrap() as u64;
+        put_txn(&mt, 2, &[("b", "2")]);
+        let end = mt.wal_write_at().unwrap() as usize;
+        drop(mt);
+        let mt = MemTable::create(&opt, &reg, 2).unwrap();
+        if later_entries {
+            put_txn(&mt, 3, &[("c", "3")]);
+        }
+        drop(mt);
+        let path = mem_file_path(dir.path(), 1);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[end - 1] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+
+        let mut opt = opt;
+        if later_entries {
+            // Twice: the first try must not cut the file.
+            for _ in 0..2 {
+                let err = open_mem_tables(&opt, &reg).err().expect("opened");
+                assert!(matches!(err.root(), Error::Corruption(_)), "{err}");
+                assert!(err.to_string().contains("00001.mem"), "{err}");
+                assert!(fs::read(&path).unwrap() == bytes);
+            }
+            opt = opt.with_truncate_corrupt_wal(true);
+        }
+        let (mts, next) = open_mem_tables(&opt, &reg).unwrap();
+        assert_eq!(next, 3);
+        // Oldest first.
+        let versions: Vec<_> = mts.iter().map(MemTable::max_version).collect();
+        assert_eq!(versions, if later_entries { vec![1, 3] } else { vec![1] });
+        drop(mts);
+        assert_eq!(fs::metadata(&path).unwrap().len(), first_end);
+    }
+}
+
+/// Entries outside of transactions (GC, backup loads) are committed too.
+#[test]
+fn damage_before_plain_entries() {
     let dir = tempfile::tempdir().unwrap();
     let opt = options(dir.path());
     let reg = registry(&opt);
@@ -126,16 +239,100 @@ fn corrupt_entry_stops_replay() {
         ends.push(mt.wal_write_at().unwrap());
     }
     drop(mt);
-
-    // Flip a byte inside entry 6 (its CRC no longer matches).
     let path = mem_file_path(dir.path(), 1);
     let mut bytes = fs::read(&path).unwrap();
     bytes[ends[5] as usize + 4] ^= 0xff;
     fs::write(&path, &bytes).unwrap();
 
+    let err = open_mem_tables(&opt, &reg).err().expect("opened");
+    assert!(matches!(err.root(), Error::Corruption(_)), "{err}");
+    let opt = opt.with_truncate_corrupt_wal(true);
     let (mts, _) = open_mem_tables(&opt, &reg).unwrap();
     assert_eq!(contents(&mts[0]).len(), 6);
+    drop(mts);
     assert_eq!(fs::metadata(&path).unwrap().len(), ends[5] as u64);
+}
+
+/// The only committed entry after the damage has a CRC that ends in a zero,
+/// like the empty rest of the file.
+#[test]
+fn damage_before_a_checksum_that_ends_in_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = options(dir.path());
+    let reg = registry(&opt);
+    let path = mem_file_path(dir.path(), 1);
+    let found = (0..5000u32).any(|i| {
+        let mt = MemTable::create(&opt, &reg, 1).unwrap();
+        mt.put(&key_with_ts(b"a", 1), vs(b"1", 0)).unwrap();
+        mt.put(&key_with_ts(b"b", 1), vs(&i.to_be_bytes(), 0))
+            .unwrap();
+        let end = mt.wal_write_at().unwrap() as usize;
+        drop(mt);
+        let mut bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        if bytes[end - 1] != 0 {
+            return false;
+        }
+        bytes[VLOG_HEADER_SIZE as usize + 5] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        true
+    });
+    assert!(found);
+    let err = open_mem_tables(&opt, &reg).err().expect("opened");
+    assert!(matches!(err.root(), Error::Corruption(_)), "{err}");
+}
+
+/// A complete entry of an unfinished transaction can hold encoded entries in
+/// its value. They are not commits.
+#[test]
+fn entries_inside_a_value_are_not_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = options(dir.path());
+    let reg = registry(&opt);
+    let mt = MemTable::create(&opt, &reg, 1).unwrap();
+    put_txn(&mt, 1, &[("a", "1")]);
+    let end = mt.wal_write_at().unwrap() as usize;
+    drop(mt);
+    let path = mem_file_path(dir.path(), 1);
+    let wal = fs::read(&path).unwrap()[..end].to_vec();
+    fs::remove_file(&path).unwrap();
+
+    let mt = MemTable::create(&opt, &reg, 1).unwrap();
+    put_txn(&mt, 1, &[("a", "1")]);
+    mt.put(&key_with_ts(b"b", 2), vs(&wal, BIT_TXN)).unwrap();
+    drop(mt);
+    let (mts, _) = open_mem_tables(&opt, &reg).unwrap();
+    assert_eq!(contents(&mts[0]).len(), 1);
+}
+
+/// What a crash can leave after the last commit is cut off, as before: part of
+/// a transaction, with a last entry that ends anywhere.
+#[test]
+fn unfinished_writes_are_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let opt = options(dir.path());
+    let reg = registry(&opt);
+    let mt = MemTable::create(&opt, &reg, 1).unwrap();
+    put_txn(&mt, 1, &[("a", "1")]);
+    let committed = mt.wal_write_at().unwrap() as usize;
+    put_txn(&mt, 2, &[("a", "2"), ("b", "2"), ("c", "2")]);
+    let end = mt.wal_write_at().unwrap() as usize;
+    drop(mt);
+    let path = mem_file_path(dir.path(), 1);
+    let good = fs::read(&path).unwrap();
+    for cut in committed..end {
+        // The CRC may end in zeros: then nothing is missing.
+        if good[cut..end].iter().all(|&b| b == 0) {
+            continue;
+        }
+        let mut bytes = good.clone();
+        bytes[cut..].fill(0);
+        fs::write(&path, bytes).unwrap();
+        let (mts, _) = open_mem_tables(&opt, &reg).unwrap();
+        assert_eq!(contents(&mts[0]).len(), 1, "cut at {cut}");
+        drop(mts);
+        assert_eq!(fs::metadata(&path).unwrap().len(), committed as u64);
+    }
 }
 
 /// A WAL with no entries is deleted on open; ids continue after the highest.

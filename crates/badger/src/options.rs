@@ -156,9 +156,29 @@ pub struct Options {
     /// could keep it from opening with the table repaired.)
     ///
     /// After a crash, a read-only open can fail with [`Error::TruncateNeeded`].
-    /// Then open the DB normally once: that fails too, but repairs its logs.
+    /// Then open the DB normally once: that fails too, but repairs its logs
+    /// (if they are damaged, only with [`Options::truncate_corrupt_wal`]).
     /// Missing table files are not skipped.
     pub skip_corrupt_tables: bool,
+    /// If the write-ahead log of a memtable is damaged, cut it there and lose
+    /// the writes after that, instead of failing to open the DB. Not in Go,
+    /// which always does this, without an error.
+    ///
+    /// The DB is then as it was before the first damaged write, except that
+    /// later write-ahead logs, if any, are still replayed. The cut is
+    /// permanent, so copy the DB first if the writes matter. A read-only open
+    /// cannot cut the log, and fails with [`Error::TruncateNeeded`].
+    ///
+    /// A power loss can also cause such damage, since the system may write
+    /// later parts of the log to disk before earlier ones. Without
+    /// [`Options::sync_writes`], this can affect all recent writes. With it,
+    /// only those whose commit had not returned yet, so cutting the log loses
+    /// nothing that was reported as committed.
+    ///
+    /// A crash of the process alone does not cause it, with one unlikely
+    /// exception: a value that contains entries of a write-ahead log (such as
+    /// a copy of one) and was only partly written.
+    pub truncate_corrupt_wal: bool,
     /// Check transactions for conflicts. Off is faster.
     pub detect_conflicts: bool,
     /// Offset in each key of an 8-byte namespace, if keys have one.
@@ -220,6 +240,7 @@ impl Options {
             bypass_lock_guard: false,
             checksum_verification_mode: ChecksumVerificationMode::NoVerification,
             skip_corrupt_tables: false,
+            truncate_corrupt_wal: false,
             external_magic_version: 0,
             managed_txns: false,
         }
@@ -296,6 +317,8 @@ with_methods! {
     with_checksum_verification_mode => checksum_verification_mode: ChecksumVerificationMode;
     /// Only with `read_only`: see [`Options::skip_corrupt_tables`].
     with_skip_corrupt_tables => skip_corrupt_tables: bool;
+    /// Loses writes: see [`Options::truncate_corrupt_wal`].
+    with_truncate_corrupt_wal => truncate_corrupt_wal: bool;
     with_detect_conflicts => detect_conflicts: bool;
     with_namespace_offset => namespace_offset: Option<usize>;
     with_external_magic => external_magic_version: u16;
@@ -340,6 +363,11 @@ impl Options {
         // their size.
         if !(1 << 20..2 << 30).contains(&self.value_log_file_size) {
             return Err(Error::ValueLogSize);
+        }
+        // Offsets in a WAL are u32, and WALs are mapped at twice the size of the
+        // memtable.
+        if !self.in_memory && self.mem_table_size > u32::MAX as u64 / 2 {
+            return invalid("mem_table_size must be less than 2 GiB".into());
         }
         if self.skip_corrupt_tables && !self.read_only {
             return invalid("skip_corrupt_tables requires read_only".into());
