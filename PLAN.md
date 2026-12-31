@@ -485,11 +485,12 @@ Bugs found, all fixed with a regression test (Go has the first three):
   whose entry was zeroed also read as an empty one.
 - **Opening the DB after a crash dropped commits after a corrupt WAL entry**,
   without an error (Go does this too): the entry passed for a partial write.
-  If committed entries follow it (`LogFile::committed_after`), `DB::open` now
-  fails and keeps the file. They are not replayed, since a transaction could
+  If committed entries follow it (`LogFile::committed_after`), or a newer WAL
+  has entries, `DB::open` now fails and keeps the file. They are not replayed, since a transaction could
   be incomplete, or build on a lost one. `truncate_corrupt_wal` cuts the WAL
   at the damage, as Go does. A power loss can also leave such a WAL, if later
-  pages of unsynced writes reached the disk before earlier ones.
+  pages of unsynced writes reached the disk before earlier ones. With
+  `sync_writes`, those are only commits that had not returned yet.
 - `drop_prefix` flushes the whole memtable first. Go leaves the prefix out, so
   if the drop then fails, older versions are visible again.
 
@@ -506,8 +507,12 @@ Still open:
 - Running the benchmarks for both sides on an idle machine and writing the
   results to `crates/badger/benches/README.md` (so far only smoke-tested),
   then a profiling pass if time allows.
-- A corrupt *last* entry in a memtable's WAL still passes for a partial write
-  and is cut off, as nothing after it shows that it was complete.
+- A corrupt last entry in the newest memtable WAL still passes for a partial
+  write and is cut off, as nothing after it shows that it was complete. So does
+  the end of any WAL if it was replaced by zeros, like the unused rest of it.
+- To decide: with `sync_writes`, sync a transaction before its finish marker is
+  written. A power loss during a commit could then no longer look like damage,
+  at the cost of a second sync per commit.
 - Writing to the DB inside an `Item::value` callback can deadlock (review of
   PR #3): the callback holds the read lock of the value's file, and the write
   waits for it if that is the file being written.

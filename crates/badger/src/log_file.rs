@@ -495,6 +495,11 @@ impl LogFile {
         None
     }
 
+    /// Whether anything but zeros follows `end`.
+    pub fn written_after(&self, end: u32) -> bool {
+        written_len(&self.mmap.data()[..self.size as usize]) > end as usize
+    }
+
     /// Reads and checks the entry at `offset` (Go's `safeRead.Entry`).
     /// `Ok(None)` means the end of the valid log: end of file, a truncated
     /// entry, a malformed header or a CRC mismatch. (In Go, a varint that
